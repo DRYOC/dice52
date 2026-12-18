@@ -11,13 +11,26 @@ use crate::crypto::{decrypt, encrypt, rand_bytes, zero_bytes};
 use crate::error::{Dice52Error, Result};
 use crate::handshake::{generate_kem_keypair, generate_x25519_keypair, x25519_shared_secret};
 use crate::kdf::{
-    ck_to_mk, commit_entropy, derive_enhanced_ko, derive_hybrid_shared_secret,
-    derive_ko_commit_key, init_chain_keys, verify_commit,
+    ck_to_mk, commit_entropy, derive_enhanced_ko, derive_hybrid_shared_secret, derive_ko,
+    derive_ko_commit_key, derive_resumption_psk, init_chain_keys, kem_context, ratchet_rk,
+    verify_commit,
 };
 use crate::types::{
     Header, KoCommitMessage, KoEnhancementState, KoRevealMessage, Message, ParanoidConfig,
-    RatchetMessage, DEFAULT_MAX_MESSAGES_PER_EPOCH, KO_INFO, RK_RATCHET_INFO, SIG_CONTEXT, VERSION,
+    RatchetMessage, DEFAULT_MAX_MESSAGES_PER_EPOCH, ROLE_INITIATOR, ROLE_RESPONDER,
+    SIG_CONTEXT_RATCHET, VERSION,
 };
+
+/// Builds the data signed by a ratchet initiator (Section 12.2):
+/// "Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KEMPub || ECDHPub
+fn ratchet_signed_data(session_id: u32, epoch: u64, kem_pub: &[u8], ecdh_pub: &[u8]) -> Vec<u8> {
+    let mut data = SIG_CONTEXT_RATCHET.to_vec();
+    data.extend_from_slice(&session_id.to_be_bytes());
+    data.extend_from_slice(&epoch.to_be_bytes());
+    data.extend_from_slice(kem_pub);
+    data.extend_from_slice(ecdh_pub);
+    data
+}
 
 /// Session state for a Dice52 PQ ratchet session
 pub struct Session {
@@ -79,9 +92,6 @@ struct SessionInner {
 
     /// Flag indicating Ko re-enhancement is needed
     pending_ko_reenhance: bool,
-
-    /// Stored shared secret for Ko re-enhancement (only in paranoid mode)
-    last_shared_secret: Option<Vec<u8>>,
 }
 
 impl Session {
@@ -145,7 +155,6 @@ impl Session {
                 paranoid_config: ParanoidConfig::default(),
                 last_ko_enhanced_epoch: 0,
                 pending_ko_reenhance: false,
-                last_shared_secret: None,
             }),
         }
     }
@@ -191,7 +200,6 @@ impl Session {
                 paranoid_config: ParanoidConfig::default(),
                 last_ko_enhanced_epoch: 0,
                 pending_ko_reenhance: false,
-                last_shared_secret: None,
             }),
         }
     }
@@ -239,7 +247,7 @@ impl Session {
             return Err(Dice52Error::EpochExhausted);
         }
 
-        let (next_ck, mut mk) = ck_to_mk(&inner.cks, &inner.ko, inner.ns, 0, &inner.rk);
+        let (next_ck, mut mk) = ck_to_mk(&inner.cks, &inner.ko, inner.ns, 0);
         inner.cks = next_ck;
 
         // Section 11.1: AD must include version, epoch, message number, direction
@@ -287,7 +295,7 @@ impl Session {
         }
 
         // Derive MK using message number from header (use dir=0 to match sender)
-        let (next_ck, mut mk) = ck_to_mk(&inner.ckr, &inner.ko, header.msg_num, 0, &inner.rk);
+        let (next_ck, mut mk) = ck_to_mk(&inner.ckr, &inner.ko, header.msg_num, 0);
         inner.ckr = next_ck;
 
         // Reconstruct AD with send direction for decryption (match sender's AD)
@@ -328,11 +336,10 @@ impl Session {
         inner.ecdh_priv = ecdh_priv;
         inner.ecdh_pub = ecdh_pub.clone();
 
-        // Sign both public keys: SigContext || KEMPub || ECDHPub
+        // Sign both public keys, bound to this session and epoch so the
+        // signed message cannot be replayed in another session or epoch
         let pub_bytes = inner.kem_pub.as_bytes();
-        let mut to_sign = SIG_CONTEXT.to_vec();
-        to_sign.extend_from_slice(pub_bytes);
-        to_sign.extend_from_slice(&ecdh_pub);
+        let to_sign = ratchet_signed_data(inner.session_id, inner.epoch, pub_bytes, &ecdh_pub);
 
         let sig = dilithium3::detached_sign(&to_sign, &inner.id_priv);
 
@@ -359,10 +366,9 @@ impl Session {
             .as_ref()
             .ok_or(Dice52Error::InvalidRatchetSignature)?;
 
-        // Verify signature over SigContext || KEMPub || ECDHPub
-        let mut to_verify = SIG_CONTEXT.to_vec();
-        to_verify.extend_from_slice(pub_key_bytes);
-        to_verify.extend_from_slice(peer_ecdh_pub);
+        // Verify signature over SessionID || Epoch || KEMPub || ECDHPub
+        let to_verify =
+            ratchet_signed_data(inner.session_id, inner.epoch, pub_key_bytes, peer_ecdh_pub);
 
         let sig = dilithium3::DetachedSignature::from_bytes(sig_bytes)
             .map_err(|_| Dice52Error::InvalidRatchetSignature)?;
@@ -383,8 +389,12 @@ impl Session {
         // X25519 key agreement
         let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh_pub)?;
 
-        // Derive hybrid shared secret
-        let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
+        // Derive hybrid shared secret, bound to the public values of the exchange
+        let ss_hybrid = derive_hybrid_shared_secret(
+            ss_pq.as_bytes(),
+            &ss_ecdh,
+            &kem_context(pub_key_bytes, peer_ecdh_pub, ct.as_bytes(), &ecdh_pub),
+        );
 
         // Apply ratchet with hybrid shared secret (responder)
         Self::apply_ratchet_inner(&mut inner, &ss_hybrid, false);
@@ -417,31 +427,29 @@ impl Session {
         // X25519 key agreement with responder's ephemeral public key
         let ss_ecdh = x25519_shared_secret(&inner.ecdh_priv, peer_ecdh_pub)?;
 
-        // Derive hybrid shared secret
-        let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
+        // Derive hybrid shared secret, bound to the public values of the exchange
+        let ss_hybrid = derive_hybrid_shared_secret(
+            ss_pq.as_bytes(),
+            &ss_ecdh,
+            &kem_context(
+                inner.kem_pub.as_bytes(),
+                &inner.ecdh_pub,
+                ct_bytes,
+                peer_ecdh_pub,
+            ),
+        );
 
         Self::apply_ratchet_inner(&mut inner, &ss_hybrid, true); // Initiator
         Ok(())
     }
 
-    /// Internal ratchet application
+    /// Internal ratchet application (Section 12.5)
     fn apply_ratchet_inner(inner: &mut SessionInner, ss: &[u8], as_initiator: bool) {
-        use hkdf::Hkdf;
-        use sha2::Sha256;
-
-        // RK = HKDF(RK || SS || Ko, "Dice52-RK-Ratchet")
-        let mut combined = inner.rk.to_vec();
-        combined.extend_from_slice(ss);
-        combined.extend_from_slice(&inner.ko);
-
-        let hk = Hkdf::<Sha256>::new(None, &combined);
-        hk.expand(RK_RATCHET_INFO, &mut inner.rk)
-            .expect("HKDF expansion should not fail");
-
-        // Ko = HKDF(RK, "Dice52-Ko")
-        let hk = Hkdf::<Sha256>::new(None, &inner.rk);
-        hk.expand(KO_INFO, &mut inner.ko)
-            .expect("HKDF expansion should not fail");
+        // The old Ko keys both derivations, so entropy that entered through Ko
+        // (PSK, commit-reveal contributions) carries into the new RK and Ko.
+        let new_rk = ratchet_rk(&inner.rk, ss, &inner.ko);
+        inner.ko = derive_ko(&new_rk, &inner.ko);
+        inner.rk = new_rk;
 
         // Reinitialize chain keys
         let (cks, ckr) = init_chain_keys(&inner.rk, &inner.ko);
@@ -463,9 +471,16 @@ impl Session {
             let epochs_since_last_enhance = inner.epoch - inner.last_ko_enhanced_epoch;
             if epochs_since_last_enhance >= inner.paranoid_config.ko_reenhance_interval {
                 inner.pending_ko_reenhance = true;
-                // Store shared secret for re-enhancement
-                inner.last_shared_secret = Some(ss.to_vec());
             }
+        }
+    }
+
+    /// Role byte of this party and of its peer
+    fn roles(inner: &SessionInner) -> (u8, u8) {
+        if inner.is_initiator {
+            (ROLE_INITIATOR, ROLE_RESPONDER)
+        } else {
+            (ROLE_RESPONDER, ROLE_INITIATOR)
         }
     }
 
@@ -490,12 +505,12 @@ impl Session {
 
     /// Start Ko enhancement: generate local entropy and create commit message
     ///
-    /// # Arguments
-    /// * `ss` - Original shared secret from handshake (for deriving TK)
+    /// The temporary keys come from the session's own RK and Ko, so the handshake
+    /// secret does not have to be kept after the initial keys are derived.
     ///
     /// # Returns
     /// Commit message to send to peer
-    pub fn ko_start_enhancement(&self, ss: &[u8]) -> Result<KoCommitMessage> {
+    pub fn ko_start_enhancement(&self) -> Result<KoCommitMessage> {
         use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
 
         let mut inner = self.inner.lock();
@@ -506,18 +521,28 @@ impl Session {
             ));
         }
 
+        // A second start would encrypt a new commit under the same key and nonce
+        if inner.ko_enhancement.is_some() {
+            return Err(Dice52Error::KoEnhancementError(
+                "Ko enhancement already in progress".into(),
+            ));
+        }
+
         // Generate local entropy
         let entropy_vec = rand_bytes(32);
         let mut local_entropy = [0u8; 32];
         local_entropy.copy_from_slice(&entropy_vec);
 
-        // Derive temporary key
-        let tk = derive_ko_commit_key(ss);
+        // Derive one temporary key per direction
+        let (local_role, peer_role) = Self::roles(&inner);
+        let tk = derive_ko_commit_key(&inner.rk, &inner.ko, local_role, inner.epoch);
+        let peer_tk = derive_ko_commit_key(&inner.rk, &inner.ko, peer_role, inner.epoch);
 
         // Create commitment
-        let local_commit = commit_entropy(inner.session_id, &local_entropy);
+        let local_commit =
+            commit_entropy(inner.session_id, local_role, inner.epoch, &local_entropy);
 
-        // Encrypt commitment with TK (nonce = 0 for commit)
+        // Encrypt commitment with our TK (nonce = 0 for commit)
         let cipher = ChaCha20Poly1305::new_from_slice(&tk).expect("Invalid key length");
         let nonce = Nonce::from([0u8; 12]);
         let commit_ct = cipher
@@ -533,6 +558,7 @@ impl Session {
         // Store state
         inner.ko_enhancement = Some(KoEnhancementState {
             tk,
+            peer_tk,
             local_entropy,
             local_commit,
             peer_commit: None,
@@ -559,10 +585,12 @@ impl Session {
             .as_mut()
             .ok_or_else(|| Dice52Error::KoEnhancementError("enhancement not started".into()))?;
 
-        // Decrypt peer's commit
-        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
+        // Decrypt peer's commit with the peer's TK. A commit reflected back to
+        // its sender fails here, because it was encrypted under our own TK.
+        let peer_cipher =
+            ChaCha20Poly1305::new_from_slice(&state.peer_tk).expect("Invalid key length");
         let nonce = Nonce::from([0u8; 12]);
-        let peer_commit_bytes = cipher
+        let peer_commit_bytes = peer_cipher
             .decrypt(
                 &nonce,
                 chacha20poly1305::aead::Payload {
@@ -583,7 +611,8 @@ impl Session {
         peer_commit.copy_from_slice(&peer_commit_bytes);
         state.peer_commit = Some(peer_commit);
 
-        // Create reveal (encrypt our entropy with nonce = 1)
+        // Create reveal (encrypt our entropy with our TK, nonce = 1)
+        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
         let reveal_nonce = Nonce::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let reveal_ct = cipher
             .encrypt(
@@ -609,17 +638,19 @@ impl Session {
 
         let mut inner = self.inner.lock();
 
-        let mut state = inner
+        // The state is kept until the exchange succeeds, so a failed finalize
+        // cannot be followed by a second start under the same key and nonce
+        let state = inner
             .ko_enhancement
-            .take()
+            .as_ref()
             .ok_or_else(|| Dice52Error::KoEnhancementError("enhancement not started".into()))?;
 
         let peer_commit = state
             .peer_commit
             .ok_or_else(|| Dice52Error::KoEnhancementError("peer commit not received".into()))?;
 
-        // Decrypt peer's reveal
-        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
+        // Decrypt peer's reveal with the peer's TK
+        let cipher = ChaCha20Poly1305::new_from_slice(&state.peer_tk).expect("Invalid key length");
         let reveal_nonce = Nonce::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let peer_entropy_bytes = cipher
             .decrypt(
@@ -639,8 +670,15 @@ impl Session {
             ));
         }
 
-        // Verify commit
-        if !verify_commit(inner.session_id, &peer_entropy_bytes, &peer_commit) {
+        // Verify commit against the peer's role
+        let (_, peer_role) = Self::roles(&inner);
+        if !verify_commit(
+            inner.session_id,
+            peer_role,
+            inner.epoch,
+            &peer_entropy_bytes,
+            &peer_commit,
+        ) {
             return Err(Dice52Error::KoCommitMismatch);
         }
 
@@ -655,7 +693,9 @@ impl Session {
         inner.ko = derive_enhanced_ko(&inner.ko, r_initiator, r_responder);
 
         // Zero all sensitive state data before dropping
-        state.zeroize_all();
+        if let Some(mut state) = inner.ko_enhancement.take() {
+            state.zeroize_all();
+        }
 
         // Note: We do NOT reinitialize chain keys here.
         // Ko is used in message key derivation (ck_to_mk), so updating Ko
@@ -695,22 +735,29 @@ impl Session {
             ));
         }
 
-        let ss = inner.last_shared_secret.as_ref().ok_or_else(|| {
-            Dice52Error::KoEnhancementError("no shared secret available for re-enhancement".into())
-        })?;
+        // A second start would encrypt a new commit under the same key and nonce
+        if inner.ko_enhancement.is_some() {
+            return Err(Dice52Error::KoEnhancementError(
+                "Ko enhancement already in progress".into(),
+            ));
+        }
 
         // Generate local entropy
         let entropy_vec = rand_bytes(32);
         let mut local_entropy = [0u8; 32];
         local_entropy.copy_from_slice(&entropy_vec);
 
-        // Derive temporary key from the ratchet shared secret
-        let tk = derive_ko_commit_key(ss);
+        // Derive one temporary key per direction from the current RK and Ko,
+        // which chain every earlier secret of the session
+        let (local_role, peer_role) = Self::roles(&inner);
+        let tk = derive_ko_commit_key(&inner.rk, &inner.ko, local_role, inner.epoch);
+        let peer_tk = derive_ko_commit_key(&inner.rk, &inner.ko, peer_role, inner.epoch);
 
         // Create commitment
-        let local_commit = commit_entropy(inner.session_id, &local_entropy);
+        let local_commit =
+            commit_entropy(inner.session_id, local_role, inner.epoch, &local_entropy);
 
-        // Encrypt commitment with TK (nonce = 0 for commit)
+        // Encrypt commitment with our TK (nonce = 0 for commit)
         let cipher = ChaCha20Poly1305::new_from_slice(&tk).expect("Invalid key length");
         let nonce = Nonce::from([0u8; 12]);
         let commit_ct = cipher
@@ -726,6 +773,7 @@ impl Session {
         // Store state
         inner.ko_enhancement = Some(KoEnhancementState {
             tk,
+            peer_tk,
             local_entropy,
             local_commit,
             peer_commit: None,
@@ -749,10 +797,11 @@ impl Session {
             .as_mut()
             .ok_or_else(|| Dice52Error::KoEnhancementError("re-enhancement not started".into()))?;
 
-        // Decrypt peer's commit
-        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
+        // Decrypt peer's commit with the peer's TK
+        let peer_cipher =
+            ChaCha20Poly1305::new_from_slice(&state.peer_tk).expect("Invalid key length");
         let nonce = Nonce::from([0u8; 12]);
-        let peer_commit_bytes = cipher
+        let peer_commit_bytes = peer_cipher
             .decrypt(
                 &nonce,
                 chacha20poly1305::aead::Payload {
@@ -773,7 +822,8 @@ impl Session {
         peer_commit.copy_from_slice(&peer_commit_bytes);
         state.peer_commit = Some(peer_commit);
 
-        // Create reveal (encrypt our entropy with nonce = 1)
+        // Create reveal (encrypt our entropy with our TK, nonce = 1)
+        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
         let reveal_nonce = Nonce::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let reveal_ct = cipher
             .encrypt(
@@ -796,17 +846,19 @@ impl Session {
 
         let mut inner = self.inner.lock();
 
-        let mut state = inner
+        // The state is kept until the exchange succeeds, so a failed finalize
+        // cannot be followed by a second start under the same key and nonce
+        let state = inner
             .ko_enhancement
-            .take()
+            .as_ref()
             .ok_or_else(|| Dice52Error::KoEnhancementError("re-enhancement not started".into()))?;
 
         let peer_commit = state
             .peer_commit
             .ok_or_else(|| Dice52Error::KoEnhancementError("peer commit not received".into()))?;
 
-        // Decrypt peer's reveal
-        let cipher = ChaCha20Poly1305::new_from_slice(&state.tk).expect("Invalid key length");
+        // Decrypt peer's reveal with the peer's TK
+        let cipher = ChaCha20Poly1305::new_from_slice(&state.peer_tk).expect("Invalid key length");
         let reveal_nonce = Nonce::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let peer_entropy_bytes = cipher
             .decrypt(
@@ -826,8 +878,15 @@ impl Session {
             ));
         }
 
-        // Verify commit
-        if !verify_commit(inner.session_id, &peer_entropy_bytes, &peer_commit) {
+        // Verify commit against the peer's role
+        let (_, peer_role) = Self::roles(&inner);
+        if !verify_commit(
+            inner.session_id,
+            peer_role,
+            inner.epoch,
+            &peer_entropy_bytes,
+            &peer_commit,
+        ) {
             return Err(Dice52Error::KoCommitMismatch);
         }
 
@@ -842,80 +901,122 @@ impl Session {
         inner.ko = derive_enhanced_ko(&inner.ko, r_initiator, r_responder);
 
         // Zero all sensitive state data
-        state.zeroize_all();
-        if let Some(ref mut ss) = inner.last_shared_secret {
-            zero_bytes(ss);
+        if let Some(mut state) = inner.ko_enhancement.take() {
+            state.zeroize_all();
         }
 
         // Clear state
         inner.last_ko_enhanced_epoch = inner.epoch;
         inner.pending_ko_reenhance = false;
-        inner.last_shared_secret = None;
 
         Ok(())
+    }
+
+    // =========================================================================
+    // Resumption PSK (Section 7.3)
+    // =========================================================================
+
+    /// Export a secret for use as the PSK of a later session with the same peer
+    ///
+    /// Both parties must call it at the same point of the session (same epoch,
+    /// same Ko enhancement state) to obtain the same value.
+    pub fn export_resumption_psk(&self) -> [u8; 32] {
+        let inner = self.inner.lock();
+        derive_resumption_psk(&inner.rk, &inner.ko)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake::{
-        generate_signing_keypair, initiator_encapsulate, responder_decapsulate,
-    };
+    use crate::handshake::tests::{new_test_party, run_handshake, TestParty};
     use crate::kdf::derive_initial_keys;
+    use crate::types::PSK_LEN;
 
-    fn create_test_sessions() -> (Session, Session, Vec<u8>) {
-        // Generate KEM key pairs
-        let (kem_pub_a, kem_priv_a) = generate_kem_keypair();
-        let (kem_pub_b, kem_priv_b) = generate_kem_keypair();
+    fn new_test_session(
+        own: &TestParty,
+        peer: &TestParty,
+        ss: &[u8],
+        psk: Option<&[u8]>,
+        initiator: bool,
+    ) -> Session {
+        let (rk, ko) = derive_initial_keys(ss, psk).unwrap();
+        let (mut cks, mut ckr) = init_chain_keys(&rk, &ko);
+        if !initiator {
+            // Responder's send = initiator's receive
+            std::mem::swap(&mut cks, &mut ckr);
+        }
 
-        // Generate identity key pairs
-        let (id_pub_a, id_priv_a) = generate_signing_keypair();
-        let (id_pub_b, id_priv_b) = generate_signing_keypair();
-
-        // Alice encapsulates to Bob's public key
-        let (ss, ct) = initiator_encapsulate(&kem_pub_b);
-
-        // Bob decapsulates
-        let ss_bob = responder_decapsulate(&kem_priv_b, &ct).unwrap();
-
-        assert_eq!(ss, ss_bob);
-
-        // Derive initial keys
-        let (rk_alice, ko_alice) = derive_initial_keys(&ss);
-        let (rk_bob, ko_bob) = derive_initial_keys(&ss_bob);
-
-        // Initialize chain keys
-        let (cks_alice, ckr_alice) = init_chain_keys(&rk_alice, &ko_alice);
-        let (cks_bob, ckr_bob) = init_chain_keys(&rk_bob, &ko_bob);
-
-        let alice = Session::new_with_role(
+        Session::new_with_ecdh(
             1,
-            rk_alice,
-            ko_alice,
-            cks_alice,
-            ckr_alice,
-            kem_pub_a,
-            kem_priv_a,
-            id_pub_a.clone(),
-            id_priv_a,
-            id_pub_b.clone(),
-            true, // Alice is initiator
-        );
+            rk,
+            ko,
+            cks,
+            ckr,
+            own.kem_pub,
+            own.kem_priv,
+            own.ecdh_pub.clone(),
+            own.ecdh_priv.clone(),
+            peer.ecdh_pub.clone(),
+            own.id_pub,
+            own.id_priv,
+            peer.id_pub,
+            initiator,
+        )
+    }
 
-        // Bob's send = Alice's receive, Bob's receive = Alice's send
-        let bob = Session::new_with_role(
-            1, rk_bob, ko_bob, ckr_bob, // Bob's send = Alice's receive
-            cks_bob, // Bob's receive = Alice's send
-            kem_pub_b, kem_priv_b, id_pub_b, id_priv_b, id_pub_a, false, // Bob is responder
-        );
+    /// Runs the authenticated handshake and builds both sessions. Each side
+    /// gets its own PSK so tests can make them disagree.
+    fn create_test_sessions_with_psk(
+        psk_alice: Option<&[u8]>,
+        psk_bob: Option<&[u8]>,
+    ) -> (Session, Session) {
+        let a = new_test_party();
+        let b = new_test_party();
+        let (ss_alice, ss_bob) = run_handshake(&a, &b);
 
-        (alice, bob, ss)
+        (
+            new_test_session(&a, &b, &ss_alice, psk_alice, true),
+            new_test_session(&b, &a, &ss_bob, psk_bob, false),
+        )
+    }
+
+    fn create_test_sessions() -> (Session, Session) {
+        create_test_sessions_with_psk(None, None)
+    }
+
+    /// Runs the full commit-reveal exchange between two sessions
+    fn run_ko_enhancement(alice: &Session, bob: &Session) {
+        let alice_commit = alice.ko_start_enhancement().unwrap();
+        let bob_commit = bob.ko_start_enhancement().unwrap();
+        let alice_reveal = alice.ko_process_commit(&bob_commit).unwrap();
+        let bob_reveal = bob.ko_process_commit(&alice_commit).unwrap();
+        alice.ko_finalize(&bob_reveal).unwrap();
+        bob.ko_finalize(&alice_reveal).unwrap();
+    }
+
+    /// Runs a full ratchet initiated by a
+    fn run_ratchet(a: &Session, b: &Session) {
+        let init = a.initiate_ratchet().unwrap();
+        let resp = b.respond_ratchet(&init).unwrap();
+        a.finalize_ratchet(&resp).unwrap();
+    }
+
+    /// Sends one message from sender to receiver and checks it round-trips
+    fn exchange(sender: &Session, receiver: &Session, plaintext: &str) {
+        let msg = sender.send(plaintext.as_bytes()).unwrap();
+        assert_eq!(receiver.receive(&msg).unwrap(), plaintext.as_bytes());
+    }
+
+    /// Returns the session's current (RK, Ko)
+    fn keys(session: &Session) -> ([u8; 32], [u8; 32]) {
+        let inner = session.inner.lock();
+        (inner.rk, inner.ko)
     }
 
     #[test]
     fn test_send_receive() {
-        let (alice, bob, _ss) = create_test_sessions();
+        let (alice, bob) = create_test_sessions();
 
         let plaintext = b"Quantum-safe hello!";
         let msg = alice.send(plaintext).unwrap();
@@ -926,7 +1027,7 @@ mod tests {
 
     #[test]
     fn test_multiple_messages() {
-        let (alice, bob, _ss) = create_test_sessions();
+        let (alice, bob) = create_test_sessions();
 
         for i in 0..5 {
             let plaintext = format!("Message {}", i);
@@ -938,59 +1039,56 @@ mod tests {
 
     #[test]
     fn test_ko_enhancement() {
-        let (alice, bob, ss) = create_test_sessions();
+        let (alice, bob) = create_test_sessions();
 
         // Both sessions should start without Ko enhancement
         assert!(!alice.is_ko_enhanced());
         assert!(!bob.is_ko_enhanced());
 
-        // Step 1: Both parties start enhancement and exchange commits
-        let alice_commit = alice.ko_start_enhancement(&ss).unwrap();
-        let bob_commit = bob.ko_start_enhancement(&ss).unwrap();
-
-        // Step 2: Process received commits and create reveals
-        let alice_reveal = alice.ko_process_commit(&bob_commit).unwrap();
-        let bob_reveal = bob.ko_process_commit(&alice_commit).unwrap();
-
-        // Step 3: Finalize with received reveals
-        alice.ko_finalize(&bob_reveal).unwrap();
-        bob.ko_finalize(&alice_reveal).unwrap();
+        let (_, ko_before) = keys(&alice);
+        run_ko_enhancement(&alice, &bob);
 
         // Both sessions should now have enhanced Ko
         assert!(alice.is_ko_enhanced());
         assert!(bob.is_ko_enhanced());
 
+        // Both parties should derive the same enhanced Ko, and it should change
+        assert_eq!(keys(&alice), keys(&bob));
+        assert_ne!(keys(&alice).1, ko_before);
+
         // Verify they can still communicate
-        let plaintext = b"Post-enhancement message!";
-        let msg = alice.send(plaintext).unwrap();
-        let decrypted = bob.receive(&msg).unwrap();
-        assert_eq!(decrypted, plaintext);
+        exchange(&alice, &bob, "Post-enhancement message!");
     }
 
     #[test]
     fn test_ko_enhancement_prevents_double_enhancement() {
-        let (alice, bob, ss) = create_test_sessions();
+        let (alice, bob) = create_test_sessions();
 
         // Complete full enhancement
-        let alice_commit = alice.ko_start_enhancement(&ss).unwrap();
-        let bob_commit = bob.ko_start_enhancement(&ss).unwrap();
-        let alice_reveal = alice.ko_process_commit(&bob_commit).unwrap();
-        let bob_reveal = bob.ko_process_commit(&alice_commit).unwrap();
-        alice.ko_finalize(&bob_reveal).unwrap();
-        bob.ko_finalize(&alice_reveal).unwrap();
+        run_ko_enhancement(&alice, &bob);
 
         // Starting again should fail (already enhanced)
-        let result = alice.ko_start_enhancement(&ss);
+        let result = alice.ko_start_enhancement();
         assert!(result.is_err());
     }
 
     #[test]
+    fn test_ko_enhancement_rejects_restart() {
+        let (alice, _bob) = create_test_sessions();
+
+        alice.ko_start_enhancement().unwrap();
+
+        // A second start would encrypt a second commit under the same key and nonce
+        assert!(alice.ko_start_enhancement().is_err());
+    }
+
+    #[test]
     fn test_ko_enhancement_commit_mismatch() {
-        let (alice, bob, ss) = create_test_sessions();
+        let (alice, bob) = create_test_sessions();
 
         // Start enhancement
-        let _alice_commit = alice.ko_start_enhancement(&ss).unwrap();
-        let bob_commit = bob.ko_start_enhancement(&ss).unwrap();
+        let _alice_commit = alice.ko_start_enhancement().unwrap();
+        let bob_commit = bob.ko_start_enhancement().unwrap();
 
         // Alice processes Bob's commit
         let _alice_reveal = alice.ko_process_commit(&bob_commit).unwrap();
@@ -1003,5 +1101,177 @@ mod tests {
         // Finalization should fail due to decryption error or commit mismatch
         let result = alice.ko_finalize(&fake_reveal);
         assert!(result.is_err());
+
+        // The failed finalize leaves the enhancement in progress, so a restart
+        // is still rejected
+        assert!(alice.ko_start_enhancement().is_err());
+    }
+
+    #[test]
+    fn test_ko_enhancement_rejects_reflection() {
+        let (alice, _bob) = create_test_sessions();
+
+        let alice_commit = alice.ko_start_enhancement().unwrap();
+
+        // An attacker returns Alice's own commit to her as if it were Bob's.
+        // It was encrypted under Alice's key, so it must not open under Bob's.
+        assert!(alice.ko_process_commit(&alice_commit).is_err());
+    }
+
+    #[test]
+    fn test_ko_enhancement_directions_use_different_keys() {
+        let (alice, bob) = create_test_sessions();
+
+        let alice_commit = alice.ko_start_enhancement().unwrap();
+        let bob_commit = bob.ko_start_enhancement().unwrap();
+
+        let (a, b) = (alice.inner.lock(), bob.inner.lock());
+        let a = a.ko_enhancement.as_ref().unwrap();
+        let b = b.ko_enhancement.as_ref().unwrap();
+
+        // The two parties must not encrypt under the same temporary key
+        assert_ne!(a.tk, b.tk);
+        // Each party's sending key is the other's receiving key
+        assert_eq!(a.tk, b.peer_tk);
+        assert_eq!(b.tk, a.peer_tk);
+        // Commit messages should have the same length
+        assert_eq!(alice_commit.commit_ct.len(), bob_commit.commit_ct.len());
+    }
+
+    #[test]
+    fn test_session_with_psk() {
+        let psk = rand_bytes(PSK_LEN);
+
+        let (alice, bob) = create_test_sessions_with_psk(Some(&psk), Some(&psk));
+        run_ko_enhancement(&alice, &bob);
+        exchange(&alice, &bob, "protected by the PSK");
+        run_ratchet(&alice, &bob);
+        exchange(&alice, &bob, "still protected after a ratchet");
+    }
+
+    #[test]
+    fn test_session_with_mismatched_psk() {
+        let (psk_alice, psk_bob) = (rand_bytes(PSK_LEN), rand_bytes(PSK_LEN));
+        let (alice, bob) = create_test_sessions_with_psk(Some(&psk_alice), Some(&psk_bob));
+
+        // Decryption must fail when the two sides hold different PSKs
+        let msg = alice.send(b"hello").unwrap();
+        assert!(bob.receive(&msg).is_err());
+    }
+
+    /// With a PSK, knowing the handshake secret is not enough to derive the keys:
+    /// an attacker who recovers SS₀ and holds no PSK computes a different Ko.
+    #[test]
+    fn test_psk_survives_handshake_secret_compromise() {
+        let psk = rand_bytes(PSK_LEN);
+        let a = new_test_party();
+        let b = new_test_party();
+        let (ss_alice, ss_bob) = run_handshake(&a, &b);
+
+        let alice = new_test_session(&a, &b, &ss_alice, Some(&psk), true);
+        let bob = new_test_session(&b, &a, &ss_bob, Some(&psk), false);
+        let attacker = new_test_session(&b, &a, &ss_bob, None, false);
+
+        let msg = alice.send(b"secret").unwrap();
+        // An attacker with SS₀ but no PSK must not decrypt
+        assert!(attacker.receive(&msg).is_err());
+        assert_eq!(bob.receive(&msg).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn test_ratchet() {
+        let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
+        exchange(&alice, &bob, "before ratchet");
+
+        let (rk_before, ko_before) = keys(&alice);
+        run_ratchet(&alice, &bob);
+
+        assert_eq!((alice.epoch(), bob.epoch()), (1, 1));
+        // Both parties should derive the same RK and Ko
+        assert_eq!(keys(&alice), keys(&bob));
+        // Ratchet should change RK and Ko
+        let (rk, ko) = keys(&alice);
+        assert_ne!(rk, rk_before);
+        assert_ne!(ko, ko_before);
+
+        exchange(&alice, &bob, "after ratchet");
+        exchange(&bob, &alice, "and back");
+    }
+
+    #[test]
+    fn test_ratchet_signature_bound_to_epoch() {
+        let (alice, bob) = create_test_sessions();
+
+        let init = alice.initiate_ratchet().unwrap();
+        let resp = bob.respond_ratchet(&init).unwrap();
+        alice.finalize_ratchet(&resp).unwrap();
+
+        // The same signed message replayed in the next epoch must be rejected
+        assert!(matches!(
+            bob.respond_ratchet(&init),
+            Err(Dice52Error::InvalidRatchetSignature)
+        ));
+    }
+
+    #[test]
+    fn test_paranoid_reenhancement() {
+        let (alice, bob) = create_test_sessions();
+        let config = ParanoidConfig {
+            enabled: true,
+            ko_reenhance_interval: 1,
+            max_messages_per_epoch: 16,
+        };
+        alice.set_paranoid_mode(config.clone()).unwrap();
+        bob.set_paranoid_mode(config).unwrap();
+
+        run_ko_enhancement(&alice, &bob);
+        run_ratchet(&alice, &bob);
+
+        // Both sessions should need Ko re-enhancement after the ratchet
+        assert!(alice.needs_ko_reenhancement());
+        assert!(bob.needs_ko_reenhancement());
+
+        let alice_commit = alice.ko_start_reenhancement().unwrap();
+        let bob_commit = bob.ko_start_reenhancement().unwrap();
+
+        // Reflection must fail here too
+        assert!(alice.ko_process_reenhance_commit(&alice_commit).is_err());
+
+        let alice_reveal = alice.ko_process_reenhance_commit(&bob_commit).unwrap();
+        let bob_reveal = bob.ko_process_reenhance_commit(&alice_commit).unwrap();
+        alice.ko_finalize_reenhancement(&bob_reveal).unwrap();
+        bob.ko_finalize_reenhancement(&alice_reveal).unwrap();
+
+        // Re-enhancement should clear the pending flag
+        assert!(!alice.needs_ko_reenhancement());
+        assert!(!bob.needs_ko_reenhancement());
+        // Both parties should derive the same re-enhanced Ko
+        assert_eq!(keys(&alice), keys(&bob));
+        exchange(&alice, &bob, "after re-enhancement");
+    }
+
+    #[test]
+    fn test_resumption_psk() {
+        let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
+
+        let psk_alice = alice.export_resumption_psk();
+        let psk_bob = bob.export_resumption_psk();
+        assert_eq!(psk_alice.len(), PSK_LEN);
+        // Both parties should export the same resumption PSK
+        assert_eq!(psk_alice, psk_bob);
+        // The resumption PSK must not equal a session key
+        let (rk, ko) = keys(&alice);
+        assert_ne!(psk_alice, rk);
+        assert_ne!(psk_alice, ko);
+
+        // The resumption PSK should change after a ratchet
+        run_ratchet(&alice, &bob);
+        assert_ne!(psk_alice, alice.export_resumption_psk());
+
+        // The exported value seeds Ko of the next session
+        let (next1, next2) = create_test_sessions_with_psk(Some(&psk_alice), Some(&psk_bob));
+        exchange(&next1, &next2, "resumed");
     }
 }

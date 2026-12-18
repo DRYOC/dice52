@@ -2,14 +2,16 @@
 
 use pqcrypto_dilithium::dilithium3;
 use pqcrypto_kyber::kyber768;
-use pqcrypto_traits::kem::{Ciphertext, SharedSecret};
-use pqcrypto_traits::sign::DetachedSignature;
+use pqcrypto_traits::kem::{Ciphertext, PublicKey as KemPublicKey, SharedSecret};
+use pqcrypto_traits::sign::{DetachedSignature, PublicKey as SignPublicKey};
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::error::{Dice52Error, Result};
-use crate::kdf::derive_hybrid_shared_secret;
-use crate::types::{HandshakeMessage, SIG_CONTEXT};
+use crate::kdf::{
+    derive_handshake_secret, derive_hybrid_shared_secret, kem_context, transcript_hash,
+};
+use crate::types::{HandshakeMessage, SIG_CONTEXT_HANDSHAKE, SIG_CONTEXT_PREKEY};
 
 /// Result of hybrid encapsulation
 pub struct HybridEncapsulateResult {
@@ -48,20 +50,83 @@ pub fn x25519_shared_secret(our_priv: &[u8], peer_pub: &[u8]) -> Result<Vec<u8>>
     Ok(shared.as_bytes().to_vec())
 }
 
-/// Initiator handshake: hybrid encapsulation to peer's public keys and sign (Section 6.2)
+/// Sign the responder's Kyber and X25519 public keys with its identity key (Section 4.1)
+///
+/// The initiator verifies this signature before it encapsulates, so it never
+/// sends a secret to keys the responder does not own.
+/// Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
+///
+/// # Arguments
+/// * `id_priv` - Responder's Dilithium private key for signing
+/// * `kem_pub` - Responder's Kyber public key
+/// * `ecdh_pub` - Responder's X25519 public key
+///
+/// # Returns
+/// Dilithium signature over the prekeys
+pub fn sign_prekeys(
+    id_priv: &dilithium3::SecretKey,
+    kem_pub: &kyber768::PublicKey,
+    ecdh_pub: &[u8],
+) -> Vec<u8> {
+    let mut to_sign = SIG_CONTEXT_PREKEY.to_vec();
+    to_sign.extend_from_slice(kem_pub.as_bytes());
+    to_sign.extend_from_slice(ecdh_pub);
+
+    dilithium3::detached_sign(&to_sign, id_priv)
+        .as_bytes()
+        .to_vec()
+}
+
+/// Verify the responder's signature over its prekeys (Section 4.1)
+///
+/// # Arguments
+/// * `id_pub` - Responder's Dilithium public key for verification
+/// * `kem_pub` - Responder's Kyber public key
+/// * `ecdh_pub` - Responder's X25519 public key
+/// * `sig` - Signature to verify
+///
+/// # Returns
+/// True if the signature is valid
+pub fn verify_prekeys(
+    id_pub: &dilithium3::PublicKey,
+    kem_pub: &kyber768::PublicKey,
+    ecdh_pub: &[u8],
+    sig: &[u8],
+) -> bool {
+    let mut to_verify = SIG_CONTEXT_PREKEY.to_vec();
+    to_verify.extend_from_slice(kem_pub.as_bytes());
+    to_verify.extend_from_slice(ecdh_pub);
+
+    dilithium3::DetachedSignature::from_bytes(sig)
+        .is_ok_and(|sig| dilithium3::verify_detached_signature(&sig, &to_verify, id_pub).is_ok())
+}
+
+/// Initiator handshake: verify the peer's prekeys, hybrid encapsulation to them
+/// and sign the handshake transcript (Section 6.2)
 ///
 /// # Arguments
 /// * `peer_kem` - Peer's Kyber public key
 /// * `peer_ecdh` - Peer's X25519 public key
+/// * `prekey_sig` - Peer's signature over `peer_kem` and `peer_ecdh`
+/// * `peer_id` - Peer's Dilithium public key for verification
 /// * `id_priv` - Our Dilithium private key for signing
+/// * `id_pub` - Our Dilithium public key
 ///
 /// # Returns
-/// Tuple of (handshake_message, hybrid_shared_secret, our_ecdh_private_key)
+/// Tuple of (handshake_message, handshake_secret, our_ecdh_private_key)
 pub fn initiator_handshake(
     peer_kem: &kyber768::PublicKey,
     peer_ecdh: &[u8],
+    prekey_sig: &[u8],
+    peer_id: &dilithium3::PublicKey,
     id_priv: &dilithium3::SecretKey,
+    id_pub: &dilithium3::PublicKey,
 ) -> Result<(HandshakeMessage, Vec<u8>, Vec<u8>)> {
+    // Verify the peer's prekey signature
+    if !verify_prekeys(peer_id, peer_kem, peer_ecdh, prekey_sig) {
+        return Err(Dice52Error::InvalidPrekeySignature);
+    }
+
     // Generate ephemeral X25519 key pair
     let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
 
@@ -71,16 +136,31 @@ pub fn initiator_handshake(
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh)?;
 
-    // Derive hybrid shared secret
-    let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
-
-    // Sign: context || ciphertext || ecdh_pub
+    // Derive hybrid shared secret, bound to the public values of the exchange
     let ct_bytes = ct.as_bytes();
-    let mut to_sign = SIG_CONTEXT.to_vec();
-    to_sign.extend_from_slice(ct_bytes);
-    to_sign.extend_from_slice(&ecdh_pub);
+    let ss_hybrid = derive_hybrid_shared_secret(
+        ss_pq.as_bytes(),
+        &ss_ecdh,
+        &kem_context(peer_kem.as_bytes(), peer_ecdh, ct_bytes, &ecdh_pub),
+    );
+
+    // Sign the transcript hash, which covers both identities,
+    // the peer's prekeys and both handshake values
+    let th = transcript_hash(
+        id_pub.as_bytes(),
+        peer_id.as_bytes(),
+        peer_kem.as_bytes(),
+        peer_ecdh,
+        ct_bytes,
+        &ecdh_pub,
+    );
+    let mut to_sign = SIG_CONTEXT_HANDSHAKE.to_vec();
+    to_sign.extend_from_slice(&th);
 
     let sig = dilithium3::detached_sign(&to_sign, id_priv);
+
+    // Bind the shared secret to the transcript
+    let ss = derive_handshake_secret(&ss_hybrid, &th);
 
     Ok((
         HandshakeMessage {
@@ -88,7 +168,7 @@ pub fn initiator_handshake(
             ecdh_pub,
             sig: sig.as_bytes().to_vec(),
         },
-        ss_hybrid.to_vec(),
+        ss.to_vec(),
         ecdh_priv,
     ))
 }
@@ -98,21 +178,34 @@ pub fn initiator_handshake(
 /// # Arguments
 /// * `msg` - Received handshake message
 /// * `kem_priv` - Our Kyber private key
+/// * `kem_pub` - Our Kyber public key
 /// * `ecdh_priv` - Our X25519 private key
+/// * `ecdh_pub` - Our X25519 public key
 /// * `peer_id` - Peer's Dilithium public key for verification
+/// * `id_pub` - Our Dilithium public key
 ///
 /// # Returns
-/// Hybrid shared secret
+/// Handshake secret
 pub fn responder_handshake(
     msg: &HandshakeMessage,
     kem_priv: &kyber768::SecretKey,
+    kem_pub: &kyber768::PublicKey,
     ecdh_priv: &[u8],
+    ecdh_pub: &[u8],
     peer_id: &dilithium3::PublicKey,
+    id_pub: &dilithium3::PublicKey,
 ) -> Result<Vec<u8>> {
-    // Verify signature over context || ciphertext || ecdh_pub
-    let mut to_verify = SIG_CONTEXT.to_vec();
-    to_verify.extend_from_slice(&msg.kyber_ct);
-    to_verify.extend_from_slice(&msg.ecdh_pub);
+    // Verify signature over the transcript hash
+    let th = transcript_hash(
+        peer_id.as_bytes(),
+        id_pub.as_bytes(),
+        kem_pub.as_bytes(),
+        ecdh_pub,
+        &msg.kyber_ct,
+        &msg.ecdh_pub,
+    );
+    let mut to_verify = SIG_CONTEXT_HANDSHAKE.to_vec();
+    to_verify.extend_from_slice(&th);
 
     let sig = dilithium3::DetachedSignature::from_bytes(&msg.sig)
         .map_err(|_| Dice52Error::InvalidHandshakeSignature)?;
@@ -129,13 +222,20 @@ pub fn responder_handshake(
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(ecdh_priv, &msg.ecdh_pub)?;
 
-    // Derive hybrid shared secret
-    let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
+    // Derive hybrid shared secret, then bind it to the transcript
+    let ss_hybrid = derive_hybrid_shared_secret(
+        ss_pq.as_bytes(),
+        &ss_ecdh,
+        &kem_context(kem_pub.as_bytes(), ecdh_pub, &msg.kyber_ct, &msg.ecdh_pub),
+    );
 
-    Ok(ss_hybrid.to_vec())
+    Ok(derive_handshake_secret(&ss_hybrid, &th).to_vec())
 }
 
 /// Initiator hybrid encapsulate: Alice encapsulates to Bob's public keys
+///
+/// This is the unauthenticated hybrid KEM on its own: it binds neither identity.
+/// Use [`initiator_handshake`] to establish a session.
 ///
 /// # Arguments
 /// * `peer_kem` - Peer's Kyber public key
@@ -157,7 +257,11 @@ pub fn initiator_hybrid_encapsulate(
     let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh)?;
 
     // Derive hybrid shared secret
-    let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
+    let ss_hybrid = derive_hybrid_shared_secret(
+        ss_pq.as_bytes(),
+        &ss_ecdh,
+        &kem_context(peer_kem.as_bytes(), peer_ecdh, ct.as_bytes(), &ecdh_pub),
+    );
 
     Ok(HybridEncapsulateResult {
         ss_hybrid: ss_hybrid.to_vec(),
@@ -171,7 +275,9 @@ pub fn initiator_hybrid_encapsulate(
 ///
 /// # Arguments
 /// * `kem_priv` - Our Kyber private key
+/// * `kem_pub` - Our Kyber public key, which the shared secret is bound to
 /// * `ecdh_priv` - Our X25519 private key
+/// * `ecdh_pub` - Our X25519 public key, which the shared secret is bound to
 /// * `kyber_ct` - Received Kyber ciphertext
 /// * `peer_ecdh_pub` - Peer's X25519 public key
 ///
@@ -179,7 +285,9 @@ pub fn initiator_hybrid_encapsulate(
 /// Hybrid shared secret
 pub fn responder_hybrid_decapsulate(
     kem_priv: &kyber768::SecretKey,
+    kem_pub: &kyber768::PublicKey,
     ecdh_priv: &[u8],
+    ecdh_pub: &[u8],
     kyber_ct: &[u8],
     peer_ecdh_pub: &[u8],
 ) -> Result<Vec<u8>> {
@@ -193,7 +301,11 @@ pub fn responder_hybrid_decapsulate(
     let ss_ecdh = x25519_shared_secret(ecdh_priv, peer_ecdh_pub)?;
 
     // Derive hybrid shared secret
-    let ss_hybrid = derive_hybrid_shared_secret(ss_pq.as_bytes(), &ss_ecdh);
+    let ss_hybrid = derive_hybrid_shared_secret(
+        ss_pq.as_bytes(),
+        &ss_ecdh,
+        &kem_context(kem_pub.as_bytes(), ecdh_pub, kyber_ct, peer_ecdh_pub),
+    );
 
     Ok(ss_hybrid.to_vec())
 }
@@ -239,8 +351,60 @@ pub fn generate_signing_keypair() -> (dilithium3::PublicKey, dilithium3::SecretK
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// One party's long-term identity key and prekeys
+    pub struct TestParty {
+        pub kem_pub: kyber768::PublicKey,
+        pub kem_priv: kyber768::SecretKey,
+        pub ecdh_pub: Vec<u8>,
+        pub ecdh_priv: Vec<u8>,
+        pub id_pub: dilithium3::PublicKey,
+        pub id_priv: dilithium3::SecretKey,
+    }
+
+    pub fn new_test_party() -> TestParty {
+        let (kem_pub, kem_priv) = generate_kem_keypair();
+        let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
+        let (id_pub, id_priv) = generate_signing_keypair();
+
+        TestParty {
+            kem_pub,
+            kem_priv,
+            ecdh_pub,
+            ecdh_priv,
+            id_pub,
+            id_priv,
+        }
+    }
+
+    /// Runs the authenticated handshake from alice to bob and returns the
+    /// handshake secret each side derived
+    pub fn run_handshake(alice: &TestParty, bob: &TestParty) -> (Vec<u8>, Vec<u8>) {
+        let prekey_sig = sign_prekeys(&bob.id_priv, &bob.kem_pub, &bob.ecdh_pub);
+        let (msg, ss_alice, _ecdh_priv) = initiator_handshake(
+            &bob.kem_pub,
+            &bob.ecdh_pub,
+            &prekey_sig,
+            &bob.id_pub,
+            &alice.id_priv,
+            &alice.id_pub,
+        )
+        .unwrap();
+        let ss_bob = responder_handshake(
+            &msg,
+            &bob.kem_priv,
+            &bob.kem_pub,
+            &bob.ecdh_priv,
+            &bob.ecdh_pub,
+            &alice.id_pub,
+            &bob.id_pub,
+        )
+        .unwrap();
+
+        (ss_alice, ss_bob)
+    }
 
     #[test]
     fn test_x25519_key_exchange() {
@@ -268,28 +432,159 @@ mod tests {
 
         let result = initiator_hybrid_encapsulate(&kem_pub, &ecdh_pub).unwrap();
 
-        let ss2 =
-            responder_hybrid_decapsulate(&kem_priv, &ecdh_priv, &result.kyber_ct, &result.ecdh_pub)
-                .unwrap();
+        let ss2 = responder_hybrid_decapsulate(
+            &kem_priv,
+            &kem_pub,
+            &ecdh_priv,
+            &ecdh_pub,
+            &result.kyber_ct,
+            &result.ecdh_pub,
+        )
+        .unwrap();
 
         assert_eq!(result.ss_hybrid, ss2);
+
+        // The same component secrets under a different KEM context give a different key
+        let (other_ecdh_pub, _) = generate_x25519_keypair();
+        let a = derive_hybrid_shared_secret(
+            &ss2,
+            &ss2,
+            &kem_context(b"pk", &ecdh_pub, &result.kyber_ct, &result.ecdh_pub),
+        );
+        let b = derive_hybrid_shared_secret(
+            &ss2,
+            &ss2,
+            &kem_context(b"pk", &other_ecdh_pub, &result.kyber_ct, &result.ecdh_pub),
+        );
+        assert_ne!(a, b);
     }
 
     #[test]
     fn test_hybrid_handshake() {
-        let (_kem_pub_a, _kem_priv_a) = generate_kem_keypair();
-        let (kem_pub_b, kem_priv_b) = generate_kem_keypair();
-        let (_ecdh_pub_a, _ecdh_priv_a) = generate_x25519_keypair();
-        let (ecdh_pub_b, ecdh_priv_b) = generate_x25519_keypair();
-        let (id_pub_a, id_priv_a) = generate_signing_keypair();
+        let alice = new_test_party();
+        let bob = new_test_party();
 
-        // Alice initiates hybrid handshake to Bob
-        let (msg, ss_alice, _ecdh_priv) =
-            initiator_handshake(&kem_pub_b, &ecdh_pub_b, &id_priv_a).unwrap();
-
-        // Bob responds using hybrid decapsulation
-        let ss_bob = responder_handshake(&msg, &kem_priv_b, &ecdh_priv_b, &id_pub_a).unwrap();
-
+        // Both parties should derive the same handshake secret
+        let (ss_alice, ss_bob) = run_handshake(&alice, &bob);
         assert_eq!(ss_alice, ss_bob);
+    }
+
+    #[test]
+    fn test_handshake_rejects_bad_prekey_signature() {
+        let alice = new_test_party();
+        let bob = new_test_party();
+        let eve = new_test_party();
+
+        let initiate = |kem_pub: &kyber768::PublicKey, ecdh_pub: &[u8], prekey_sig: &[u8]| {
+            initiator_handshake(
+                kem_pub,
+                ecdh_pub,
+                prekey_sig,
+                &bob.id_pub,
+                &alice.id_priv,
+                &alice.id_pub,
+            )
+        };
+
+        // Prekeys signed by someone other than the claimed responder
+        let eve_sig = sign_prekeys(&eve.id_priv, &bob.kem_pub, &bob.ecdh_pub);
+        assert!(matches!(
+            initiate(&bob.kem_pub, &bob.ecdh_pub, &eve_sig),
+            Err(Dice52Error::InvalidPrekeySignature)
+        ));
+
+        // A valid signature must not cover substituted prekeys
+        let bob_sig = sign_prekeys(&bob.id_priv, &bob.kem_pub, &bob.ecdh_pub);
+        assert!(matches!(
+            initiate(&bob.kem_pub, &eve.ecdh_pub, &bob_sig),
+            Err(Dice52Error::InvalidPrekeySignature)
+        ));
+        assert!(matches!(
+            initiate(&eve.kem_pub, &bob.ecdh_pub, &bob_sig),
+            Err(Dice52Error::InvalidPrekeySignature)
+        ));
+    }
+
+    #[test]
+    fn test_handshake_rejects_tampered_message() {
+        let alice = new_test_party();
+        let bob = new_test_party();
+
+        let prekey_sig = sign_prekeys(&bob.id_priv, &bob.kem_pub, &bob.ecdh_pub);
+        let (mut msg, _ss, _ecdh_priv) = initiator_handshake(
+            &bob.kem_pub,
+            &bob.ecdh_pub,
+            &prekey_sig,
+            &bob.id_pub,
+            &alice.id_priv,
+            &alice.id_pub,
+        )
+        .unwrap();
+
+        msg.ecdh_pub[0] ^= 0x01;
+        let result = responder_handshake(
+            &msg,
+            &bob.kem_priv,
+            &bob.kem_pub,
+            &bob.ecdh_priv,
+            &bob.ecdh_pub,
+            &alice.id_pub,
+            &bob.id_pub,
+        );
+        assert!(matches!(
+            result,
+            Err(Dice52Error::InvalidHandshakeSignature)
+        ));
+    }
+
+    /// An attacker who replaces Alice's signature with their own must not end up
+    /// with Bob holding Alice's key under the attacker's name (unknown key-share).
+    #[test]
+    fn test_handshake_binds_identities() {
+        let alice = new_test_party();
+        let bob = new_test_party();
+        let eve = new_test_party();
+
+        let prekey_sig = sign_prekeys(&bob.id_priv, &bob.kem_pub, &bob.ecdh_pub);
+        let (msg, ss_alice, _ecdh_priv) = initiator_handshake(
+            &bob.kem_pub,
+            &bob.ecdh_pub,
+            &prekey_sig,
+            &bob.id_pub,
+            &alice.id_priv,
+            &alice.id_pub,
+        )
+        .unwrap();
+
+        // Eve signs the same handshake values as herself
+        let th = transcript_hash(
+            eve.id_pub.as_bytes(),
+            bob.id_pub.as_bytes(),
+            bob.kem_pub.as_bytes(),
+            &bob.ecdh_pub,
+            &msg.kyber_ct,
+            &msg.ecdh_pub,
+        );
+        let mut to_sign = SIG_CONTEXT_HANDSHAKE.to_vec();
+        to_sign.extend_from_slice(&th);
+        let forged = HandshakeMessage {
+            sig: dilithium3::detached_sign(&to_sign, &eve.id_priv)
+                .as_bytes()
+                .to_vec(),
+            ..msg
+        };
+
+        // Bob accepts it as a handshake from Eve, but derives a different secret
+        let ss_bob = responder_handshake(
+            &forged,
+            &bob.kem_priv,
+            &bob.kem_pub,
+            &bob.ecdh_priv,
+            &bob.ecdh_pub,
+            &eve.id_pub,
+            &bob.id_pub,
+        )
+        .unwrap();
+        assert_ne!(ss_alice, ss_bob);
     }
 }

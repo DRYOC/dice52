@@ -10,6 +10,8 @@ Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. 
 
 **Hybrid KEM:** The shared secret remains secure provided at least one of the component KEMs (Kyber or X25519) remains secure. This follows the industry-standard approach used in TLS 1.3 hybrids, Signal PQ experiments, and OpenSSH PQ mode.
 
+**Pre-shared key:** An optional 32-byte pre-shared key seeds the ordering key Ko, which keys every later derivation. With it, a session stays secret even if the hybrid KEM is broken, because that protection rests on no public-key assumption.
+
 --------------------------------
 
 **Available in:**
@@ -24,7 +26,7 @@ Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. 
 
 | Aspect | Status |
 |--------|--------|
-| Specification | Draft v1 — subject to breaking changes |
+| Specification | Draft v2 — subject to breaking changes |
 | Implementation | Reference quality — not production-hardened |
 | Security Audit | **None** — awaiting independent review |
 | Formal Analysis | **None** — symbolic/computational proofs pending |
@@ -63,7 +65,9 @@ Dice52 is explicitly **NOT**:
  - Quantum resistance
  - Deterministic but hidden key ordering (Ko)
  - Per-message fresh keys
- - **Ko Enhancement**: Independent entropy contribution from both parties (defense-in-depth)
+ - **Pre-shared key**: Optional symmetric secret that seeds Ko, so secrecy does not rest on the KEM alone
+ - **Identity binding**: Session keys are bound to both identity keys and to the responder's signed prekeys
+ - **Ko Enhancement**: Fresh randomness from both parties; neither party can choose Ko alone
 
 
 ### Foundation:
@@ -81,17 +85,37 @@ The hybrid KEM ensures security even if either Kyber or X25519 is broken individ
 
 ---
 
+## Pre-Shared Key and the Ordering Key
+
+`Ko` is the HKDF salt of every derivation after the handshake: chain keys, message keys, the ratchet and the commit-reveal keys. An optional 32-byte pre-shared key (PSK) seeds it (Section 7 of the RFC):
+
+```
+RK = HKDF(SS₀, "Dice52-RK")
+Ko = HKDF(IKM = RK, salt = PSK, "Dice52-Ko")
+```
+
+| | Without a PSK | With a PSK |
+|---|---|---|
+| To read a recorded session, an attacker must | Break Kyber and X25519 | Break Kyber and X25519 **and** obtain the PSK |
+| The extra protection rests on | — | HKDF only (symmetric, no public-key assumption) |
+
+The PSK must reach both parties over a channel that does not depend on the KEM: out of band at pairing, by provisioning, or exported from an earlier session (`ExportResumptionPSK`, Section 7.3 of the RFC).
+
+---
+
 ## Ko Enhancement Protocol
 
-The Ko Enhancement Phase (Section 7.1 of the RFC) provides additional security by introducing independent entropy from both parties into the ordering key derivation.
+The Ko Enhancement Phase (Section 7.1 of the RFC) mixes fresh randomness from both parties into the ordering key.
 
 ### Why Ko Enhancement?
 
 | Without Enhancement | With Enhancement |
 |---------------------|------------------|
-| Ko derived solely from KEM shared secret | Ko includes entropy from both parties |
-| Single point of failure (KEM compromise) | Defense-in-depth (need to compromise both) |
-| Deterministic from handshake | Includes fresh randomness per session |
+| Ko fixed by the handshake and the PSK | Ko includes fresh randomness from both parties |
+| One party's randomness can determine Ko | Neither party can choose Ko alone (commit-reveal) |
+| Key agreement unconfirmed | Both parties prove they derived the same keys |
+
+The enhancement does not by itself protect against a break of the KEM: the contributions travel under keys derived from `RK` and `Ko`. That protection comes from the PSK.
 
 ### Protocol Flow
 
@@ -109,9 +133,11 @@ Alice (Initiator)                    Bob (Responder)
      |=== Session ready with enhanced Ko ==|
 ```
 
+Each party encrypts its commit and reveal under its own direction key, so the two parties never share a key and nonce, and a message reflected back to its sender is rejected.
+
 The enhanced Ko is computed as:
 ```
-Ko = HKDF(Ko_base || R_alice || R_bob, "Dice52-Ko-Enhanced")
+Ko = HKDF(IKM = R_alice || R_bob, salt = Ko, "Dice52-Ko-Enhanced")
 ```
 
 ---
@@ -209,7 +235,7 @@ Import the package in your Go code:
 import "github.com/dryoc/dice52/clients/golang/pkg/dice52"
 ```
 
-#### Example: Establishing a Session with Hybrid KEM
+#### Example: Establishing a Session with the Authenticated Hybrid Handshake
 
 ```go
 package main
@@ -242,16 +268,24 @@ func main() {
 	idPubA, idPrivA, _ := mode3.GenerateKey(rand.Reader)
 	idPubB, idPrivB, _ := mode3.GenerateKey(rand.Reader)
 
-	// Alice performs hybrid encapsulation to Bob's public keys (Kyber + X25519)
-	result, _ := dice52.InitiatorHybridEncapsulate(kemPubB, ecdhPubB)
-	ssAlice := result.SSHybrid
+	// Bob signs his prekeys with his identity key
+	prekeySig, _ := dice52.SignPrekeys(idPrivB, kemPubB, ecdhPubB)
 
-	// Bob performs hybrid decapsulation using his private keys
-	ssBob, _ := dice52.ResponderHybridDecapsulate(kemPrivB, ecdhPrivB, result.KyberCT, result.ECDHPub)
+	// Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+	// and signs the handshake transcript
+	hsMsg, ssAlice, _, _ := dice52.InitiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB, idPrivA, idPubA)
 
-	// Derive initial keys (uses hybrid shared secret internally)
-	rkAlice, koAlice := dice52.DeriveInitialKeys(ssAlice)
-	rkBob, koBob := dice52.DeriveInitialKeys(ssBob)
+	// Bob verifies Alice's signature and derives the same handshake secret
+	ssBob, _ := dice52.ResponderHandshake(hsMsg, kemPrivB, kemPubB, ecdhPrivB, ecdhPubB, idPubA, idPubB)
+
+	// Pre-shared key that seeds Ko. Both sides already hold it: exchanged
+	// out of band, or exported from an earlier session with
+	// ExportResumptionPSK. Pass nil to run without one.
+	psk := dice52.RandBytes(dice52.PSKLen)
+
+	// Derive initial keys
+	rkAlice, koAlice, _ := dice52.DeriveInitialKeys(ssAlice, psk)
+	rkBob, koBob, _ := dice52.DeriveInitialKeys(ssBob, psk)
 
 	// Initialize chain keys
 	cksAlice, ckrAlice := dice52.InitChainKeys(rkAlice, koAlice)
@@ -290,14 +324,14 @@ func main() {
 		PeerID:    idPubA,
 	}
 
-	// Ko Enhancement: Add independent entropy from both parties
-	// This provides defense-in-depth against KEM compromise
+	// Ko Enhancement: mix fresh randomness from both parties into Ko.
+	// Neither party can choose Ko alone.
 	alice.SetInitiator(true)
 	bob.SetInitiator(false)
 	
 	// Phase 1: Exchange commitments
-	aliceCommit, _ := alice.KoStartEnhancement(ssAlice)
-	bobCommit, _ := bob.KoStartEnhancement(ssBob)
+	aliceCommit, _ := alice.KoStartEnhancement()
+	bobCommit, _ := bob.KoStartEnhancement()
 	
 	// Phase 2: Exchange reveals
 	aliceReveal, _ := alice.KoProcessCommit(bobCommit)
@@ -311,6 +345,10 @@ func main() {
 	msg, _ := alice.Send([]byte("Quantum-safe hello"))
 	pt, _ := bob.Receive(msg)
 	fmt.Println(string(pt)) // "Quantum-safe hello"
+
+	// Secret to use as the PSK of the next session with the same peer
+	nextPSK := alice.ExportResumptionPSK()
+	_ = nextPSK
 }
 ```
 
@@ -350,13 +388,13 @@ Or if published to crates.io:
 dice52 = "0.1"
 ```
 
-### Usage with Hybrid KEM
+### Usage with the Authenticated Hybrid Handshake
 
 ```rust
 use dice52::{
     Session, derive_initial_keys, init_chain_keys,
     generate_kem_keypair, generate_signing_keypair, generate_x25519_keypair,
-    initiator_hybrid_encapsulate, responder_hybrid_decapsulate,
+    initiator_handshake, responder_handshake, sign_prekeys, rand_bytes, PSK_LEN,
 };
 
 fn main() {
@@ -372,21 +410,39 @@ fn main() {
     let (id_pub_a, id_priv_a) = generate_signing_keypair();
     let (id_pub_b, id_priv_b) = generate_signing_keypair();
 
-    // Alice performs hybrid encapsulation to Bob's public keys (Kyber + X25519)
-    let result = initiator_hybrid_encapsulate(&kem_pub_b, &ecdh_pub_b).unwrap();
-    let ss_alice = result.ss_hybrid.clone();
+    // Bob signs his prekeys with his identity key
+    let prekey_sig = sign_prekeys(&id_priv_b, &kem_pub_b, &ecdh_pub_b);
 
-    // Bob performs hybrid decapsulation using his private keys
-    let ss_bob = responder_hybrid_decapsulate(
-        &kem_priv_b,
-        &ecdh_priv_b,
-        &result.kyber_ct,
-        &result.ecdh_pub
+    // Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+    // and signs the handshake transcript
+    let (hs_msg, ss_alice, _) = initiator_handshake(
+        &kem_pub_b,
+        &ecdh_pub_b,
+        &prekey_sig,
+        &id_pub_b,
+        &id_priv_a,
+        &id_pub_a,
     ).unwrap();
 
-    // Derive initial keys (uses hybrid shared secret internally)
-    let (rk_alice, ko_alice) = derive_initial_keys(&ss_alice);
-    let (rk_bob, ko_bob) = derive_initial_keys(&ss_bob);
+    // Bob verifies Alice's signature and derives the same handshake secret
+    let ss_bob = responder_handshake(
+        &hs_msg,
+        &kem_priv_b,
+        &kem_pub_b,
+        &ecdh_priv_b,
+        &ecdh_pub_b,
+        &id_pub_a,
+        &id_pub_b,
+    ).unwrap();
+
+    // Pre-shared key that seeds Ko. Both sides already hold it: exchanged
+    // out of band, or exported from an earlier session with
+    // export_resumption_psk. Pass None to run without one.
+    let psk = rand_bytes(PSK_LEN);
+
+    // Derive initial keys
+    let (rk_alice, ko_alice) = derive_initial_keys(&ss_alice, Some(&psk)).unwrap();
+    let (rk_bob, ko_bob) = derive_initial_keys(&ss_bob, Some(&psk)).unwrap();
 
     // Initialize chain keys
     let (cks_alice, ckr_alice) = init_chain_keys(&rk_alice, &ko_alice);
@@ -401,7 +457,7 @@ fn main() {
         ckr_alice,
         kem_pub_a,
         kem_priv_a,
-        ecdh_pub_a,
+        ecdh_pub_a.clone(),
         ecdh_priv_a,
         ecdh_pub_b.clone(), // Peer's X25519 public key
         id_pub_a.clone(),
@@ -428,12 +484,12 @@ fn main() {
         false,  // Bob is responder
     );
 
-    // Ko Enhancement: Add independent entropy from both parties
-    // This provides defense-in-depth against KEM compromise
+    // Ko Enhancement: mix fresh randomness from both parties into Ko.
+    // Neither party can choose Ko alone.
     
     // Phase 1: Exchange commitments
-    let alice_commit = alice.ko_start_enhancement(&ss_alice).unwrap();
-    let bob_commit = bob.ko_start_enhancement(&ss_bob).unwrap();
+    let alice_commit = alice.ko_start_enhancement().unwrap();
+    let bob_commit = bob.ko_start_enhancement().unwrap();
     
     // Phase 2: Exchange reveals
     let alice_reveal = alice.ko_process_commit(&bob_commit).unwrap();
@@ -447,6 +503,9 @@ fn main() {
     let msg = alice.send(b"Quantum-safe hello").unwrap();
     let pt = bob.receive(&msg).unwrap();
     println!("{}", String::from_utf8_lossy(&pt)); // "Quantum-safe hello"
+
+    // Secret to use as the PSK of the next session with the same peer
+    let _next_psk = alice.export_resumption_psk();
 }
 ```
 
@@ -490,7 +549,8 @@ dice52/
 │   │   │   ├── handshake.go     # Handshake protocol
 │   │   │   ├── crypto.go        # ChaCha20-Poly1305 encryption
 │   │   │   ├── session.go       # Session management
-│   │   │   └── ko_enhancement_test.go  # Ko enhancement tests
+│   │   │   ├── ko_enhancement_test.go  # Ko enhancement tests
+│   │   │   └── protocol_test.go # Handshake, PSK, ratchet and vector tests
 │   │   ├── go.mod               # Go module
 │   │   └── go.sum
 │   ├── rust/                    # Rust implementation

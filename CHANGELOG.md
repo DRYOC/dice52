@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+Protocol Version 2. It is **not wire-compatible** with Version 1: every derived key, the handshake signature and the ratchet signature change. See RFC Appendix B for a side-by-side summary.
+
+### Security
+
+#### Ko Commit-Reveal: Key and Nonce Reuse
+- **Problem**: Both parties encrypted their commit and reveal under the same temporary key with the same nonces (ChaCha20-Poly1305 key and nonce reuse). An eavesdropper learned the XOR of the two contributions, and the reused Poly1305 key allowed forgeries. A party's own commit and reveal could also be reflected back to it and would verify.
+- **Fix**: One temporary key per direction: `TK_role = HKDF(IKM = RK, salt = Ko, "Dice52-Ko-CommitKey" || role || epoch)`. A party encrypts with its own role's key and decrypts with the peer's.
+- Commitments now bind the sender's role, the session ID and the epoch
+- Starting an enhancement while one is in progress is rejected, so a second commit is never encrypted under the same key and nonce
+
+#### Secrecy Under a KEM Break (Pre-Shared Key)
+- **Problem**: The commit-reveal contributions travelled under a key derived from the KEM secret alone, so an attacker who broke the KEM on a recorded handshake recovered them and `Ko`. The claim that KEM compromise does not reveal `Ko` did not hold.
+- **Fix**: An optional 32-byte pre-shared key seeds `Ko`: `Ko = HKDF(IKM = RK, salt = PSK, "Dice52-Ko")`. `Ko` is now the HKDF salt of every later derivation (chain keys, message keys, ratchet, commit-reveal keys), so every key stays secret if either the ratcheted secret or `Ko` is secret.
+- A PSK that is not exactly 32 bytes is rejected. No PSK is equivalent to an all-zero PSK.
+- The RFC and README no longer claim that the commit-reveal alone protects against a KEM break
+
+#### Identity Binding (Unknown Key-Share)
+- **Problem**: The initiator signed only the ciphertext and its ephemeral key, and the session key was not bound to either identity. An attacker could replace the signature with its own, and the responder would attribute the initiator's session to the attacker. The responder's prekeys were not signed at all.
+- **Fix**: The responder signs its prekeys with its identity key, and the initiator verifies that signature before encapsulating
+- The initiator signs a transcript hash that covers both identity keys, the responder's prekeys and both handshake values
+- The handshake secret is bound to the same transcript hash: `SS₀ = HKDF(SS_hybrid, "Dice52-Handshake-SS" || TH)`
+- Signatures carry a purpose label (`/prekey`, `/handshake`, `/ratchet`), so a signature made for one purpose is never valid for another
+
+#### Hybrid KEM Combiner
+- The hybrid shared secret is now bound to the recipient's public keys, the Kyber ciphertext and the sender's ephemeral X25519 key: `SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)`
+
+#### Ratchet
+- The ratchet signature now covers the session ID and the epoch, so a signed ratchet message cannot be replayed in a later epoch or another session
+- `Ko` after a ratchet is derived from the new `RK` under the previous `Ko` instead of from `RK` alone; `RK` is derived under the previous `Ko` as well
+- Paranoid-mode re-enhancement keys derive from the current `RK` and `Ko`. The ratchet shared secret is no longer kept in memory for this purpose.
+
+### Added
+
+- **Pre-shared key** parameter on initial key derivation (all clients)
+- **Resumption PSK** export: a secret to use as the PSK of the next session with the same peer (RFC Section 7.3)
+- **Signed prekeys**: sign and verify helpers for the responder's Kyber and X25519 public keys (RFC Section 4.1)
+- **Known-answer test vectors** for the whole key schedule (RFC Appendix A), checked by all four clients
+- Tests for handshake identity binding, prekey substitution, reflection of commit-reveal messages, PSK handling, ratchet replay and resumption
+- Test suites now run 21 (Go), 31 (Rust), 21 (Python 3) and 19 (Java) tests
+
+### Changed
+
+#### API (Go names; the Rust, Python 3 and Java clients mirror them)
+| Function | Change |
+|----------|--------|
+| `DeriveInitialKeys(ss, psk)` | New `psk` argument (`nil` for none); returns an error for an invalid PSK |
+| `DeriveHybridSharedSecret(ssPQ, ssECDH, kemContext)` | New `kemContext` argument, built with `KEMContext(...)` |
+| `InitiatorHandshake(...)` | Takes the responder's prekey signature and identity key and the initiator's own identity public key; returns the transcript-bound handshake secret |
+| `ResponderHandshake(...)` | Takes the responder's own prekey public keys and identity public key |
+| `ResponderHybridDecapsulate(...)` | Takes the responder's own Kyber and X25519 public keys |
+| `CKtoMK(ck, ko, n, dir)` | The separate salt argument is gone; `Ko` is the salt |
+| `DeriveKoCommitKey(rk, ko, role, epoch)` | Derived from `RK` and `Ko` per role instead of from the shared secret |
+| `CommitEntropy` / `VerifyCommit` | Take the role and the epoch |
+| `KoStartEnhancement()` | No longer takes the shared secret |
+| `SignPrekeys`, `VerifyPrekeys`, `KEMContext`, `TranscriptHash`, `DeriveHandshakeSecret`, `DeriveKo`, `DeriveResumptionPSK`, `Session.ExportResumptionPSK` | New |
+
+- Message header version is now `2`
+- Demos use the authenticated handshake with signed prekeys, a PSK and Ko enhancement
+
+### Documentation
+
+- RFC updated to Version 2 (Sections 3.1, 4, 4.1, 6, 7, 7.1–7.3, 8, 9, 12, 15, 16), with test vectors (Appendix A) and a summary of changes from Version 1 (Appendix B)
+- README: new section on the pre-shared key and the ordering key; corrected description of what Ko enhancement provides
+
+---
+
 ## [0.1.10] - 2026-04-18
 
 ### Changed
@@ -355,6 +423,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[0.2.0]: https://github.com/dryoc/dice52/releases/tag/0.2.0
 [0.1.10]: https://github.com/dryoc/dice52/releases/tag/v0.1.10
 [0.1.9]: https://github.com/dryoc/dice52/releases/tag/v0.1.9
 [0.1.8]: https://github.com/dryoc/dice52/releases/tag/v0.1.8

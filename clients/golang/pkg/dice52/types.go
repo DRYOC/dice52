@@ -9,30 +9,51 @@ import (
 )
 
 const (
-	Version = 1
+	Version = 2
 
-	// Protocol-specified info strings (Section 8, 9, 10)
+	// Protocol-specified info strings (Section 7, 8, 9)
 	RKInfo  = "Dice52-RK"
 	KoInfo  = "Dice52-Ko"
 	CKsInfo = "Dice52-CKs"
 	CKrInfo = "Dice52-CKr"
 	MKInfo  = "Dice52-MK"
 
-	// Ratchet info (Section 13)
+	// Ratchet info (Section 12)
 	RKRatchetInfo = "Dice52-RK-Ratchet"
 
-	// Hybrid KEM info string (Section 3.4)
-	HybridSSInfo = "Dice52-Hybrid-SS"
+	// Hybrid KEM info strings (Section 3.1, 3.4)
+	HybridSSInfo   = "Dice52-Hybrid-SS"
+	KEMContextInfo = "Dice52-KEM-Context"
+
+	// Handshake transcript binding (Section 6.4)
+	TranscriptInfo  = "Dice52-Transcript"
+	HandshakeSSInfo = "Dice52-Handshake-SS"
 
 	// Ko enhancement info strings (Section 7.1)
 	KoCommitPrefix  = "Dice52-Ko-Commit"
 	KoCommitKeyInfo = "Dice52-Ko-CommitKey"
 	KoEnhancedInfo  = "Dice52-Ko-Enhanced"
 
-	// Signature context (Section 4)
-	SigContext = "Dice52-PQ-Signature"
+	// Resumption PSK export (Section 7.3)
+	ResumptionPSKInfo = "Dice52-Resumption-PSK"
+
+	// Signature context (Section 4). Every signature uses the context
+	// followed by a purpose label, so a signature made for one purpose
+	// is never valid for another.
+	SigContext          = "Dice52-PQ-Signature"
+	SigContextPrekey    = SigContext + "/prekey"
+	SigContextHandshake = SigContext + "/handshake"
+	SigContextRatchet   = SigContext + "/ratchet"
+
+	// Role bytes that separate the two directions of the Ko
+	// commit-reveal exchange (Section 7.1)
+	RoleInitiator byte = 0x01
+	RoleResponder byte = 0x02
 
 	KeyLen = 32
+
+	// PSKLen is the required length of a pre-shared key (Section 7)
+	PSKLen = 32
 
 	// X25519 key sizes
 	X25519PublicKeySize  = 32
@@ -115,12 +136,12 @@ type Session struct {
 	paranoidConfig      ParanoidConfig
 	lastKoEnhancedEpoch uint64 // Epoch when Ko was last enhanced
 	pendingKoReenhance  bool   // Flag indicating Ko re-enhancement is needed
-	lastSharedSecret    []byte // Stored for Ko re-enhancement (only in paranoid mode)
 }
 
 // KoEnhancementState holds state during Ko enhancement protocol
 type KoEnhancementState struct {
-	TK           []byte // Temporary key for commit/reveal encryption
+	TK           []byte // Temporary key for the commit/reveal messages we send
+	PeerTK       []byte // Temporary key for the commit/reveal messages we receive
 	LocalEntropy []byte // Our local entropy
 	LocalCommit  []byte // Our commitment
 	PeerCommit   []byte // Peer's commitment (set after receiving)
@@ -134,6 +155,9 @@ func (s *KoEnhancementState) Zero() {
 	}
 	for i := range s.TK {
 		s.TK[i] = 0
+	}
+	for i := range s.PeerTK {
+		s.PeerTK[i] = 0
 	}
 	for i := range s.LocalEntropy {
 		s.LocalEntropy[i] = 0
@@ -164,7 +188,7 @@ type KoRevealMessage struct {
 type HandshakeMessage struct {
 	KyberCT []byte // Post-quantum ciphertext
 	ECDHPub []byte // X25519 ephemeral public key (32 bytes)
-	Sig     []byte // Signature over KyberCT || ECDHPub
+	Sig     []byte // Signature over the handshake transcript hash (Section 6.4)
 }
 
 // Message represents an encrypted message with header and body
@@ -177,7 +201,7 @@ type Message struct {
 type RatchetMessage struct {
 	PubKey  []byte // Kyber public key (for initiator)
 	ECDHPub []byte // X25519 public key (32 bytes)
-	Sig     []byte // Signature over PubKey || ECDHPub
+	Sig     []byte // Signature over SessionID || Epoch || PubKey || ECDHPub
 	CT      []byte // Kyber ciphertext (for responder)
 }
 

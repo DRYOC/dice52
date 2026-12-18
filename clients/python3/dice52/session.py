@@ -11,9 +11,9 @@ from Crypto.Cipher import ChaCha20_Poly1305
 from .types import (
     VERSION,
     DEFAULT_MAX_MESSAGES_PER_EPOCH,
-    KO_INFO,
-    RK_RATCHET_INFO,
-    SIG_CONTEXT,
+    SIG_CONTEXT_RATCHET,
+    ROLE_INITIATOR,
+    ROLE_RESPONDER,
     ParanoidConfig,
     Message,
     Header,
@@ -26,12 +26,15 @@ from .crypto import encrypt, decrypt, rand_bytes, zero_bytes
 from .kdf import (
     ck_to_mk,
     init_chain_keys,
-    hkdf_expand,
+    ratchet_rk,
+    derive_ko,
     derive_ko_commit_key,
     commit_entropy,
     verify_commit,
     derive_enhanced_ko,
     derive_hybrid_shared_secret,
+    kem_context,
+    derive_resumption_psk,
 )
 from .handshake import generate_kem_keypair, generate_x25519_keypair, x25519_shared_secret
 from .error import (
@@ -45,6 +48,14 @@ from .error import (
     KoCommitMismatch,
     ConfigError,
 )
+
+
+def _ratchet_signed_data(session_id: int, epoch: int, kem_pub: bytes, ecdh_pub: bytes) -> bytes:
+    """
+    Build the data signed by a ratchet initiator (Section 12.2):
+    "Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KEMPub || ECDHPub
+    """
+    return SIG_CONTEXT_RATCHET + session_id.to_bytes(4, 'big') + epoch.to_bytes(8, 'big') + kem_pub + ecdh_pub
 
 
 class Session:
@@ -121,7 +132,6 @@ class Session:
         self._paranoid_config = ParanoidConfig()
         self._last_ko_enhanced_epoch: int = 0
         self._pending_ko_reenhance: bool = False
-        self._last_shared_secret: Optional[bytes] = None
     
     def set_paranoid_mode(self, config: ParanoidConfig) -> None:
         """Enable paranoid mode with the given configuration."""
@@ -169,7 +179,7 @@ class Session:
             if self._ns >= max_messages:
                 raise EpochExhausted("Epoch exhausted: rekey required")
             
-            next_ck, mk = ck_to_mk(self._cks, self._ko, self._ns, 0, self._rk)
+            next_ck, mk = ck_to_mk(self._cks, self._ko, self._ns, 0)
             self._cks = next_ck
             
             # Section 11.1: AD must include version, epoch, message number, direction
@@ -220,7 +230,7 @@ class Session:
                 raise EpochMismatch("Epoch mismatch")
             
             # Derive MK using message number from header (use dir=0 to match sender)
-            next_ck, mk = ck_to_mk(self._ckr, self._ko, header.msg_num, 0, self._rk)
+            next_ck, mk = ck_to_mk(self._ckr, self._ko, header.msg_num, 0)
             self._ckr = next_ck
             
             # Reconstruct AD with send direction for decryption (match sender's AD)
@@ -239,14 +249,13 @@ class Session:
             return pt
     
     def _apply_ratchet(self, ss: bytes, as_initiator: bool) -> None:
-        """Internal ratchet application."""
-        # RK = HKDF(RK || SS || Ko, "Dice52-RK-Ratchet")
-        combined = self._rk + ss + self._ko
-        self._rk = hkdf_expand(combined, RK_RATCHET_INFO)
-        
-        # Ko = HKDF(RK, "Dice52-Ko")
-        self._ko = hkdf_expand(self._rk, KO_INFO)
-        
+        """Internal ratchet application (Section 12.5)."""
+        # The old Ko keys both derivations, so entropy that entered through Ko
+        # (PSK, commit-reveal contributions) carries into the new RK and Ko.
+        new_rk = ratchet_rk(self._rk, ss, self._ko)
+        self._ko = derive_ko(new_rk, self._ko)
+        self._rk = new_rk
+
         # Reinitialize chain keys
         cks, ckr = init_chain_keys(self._rk, self._ko)
         if as_initiator:
@@ -266,9 +275,13 @@ class Session:
             epochs_since_last_enhance = self._epoch - self._last_ko_enhanced_epoch
             if epochs_since_last_enhance >= self._paranoid_config.ko_reenhance_interval:
                 self._pending_ko_reenhance = True
-                # Store shared secret for re-enhancement
-                self._last_shared_secret = ss
-    
+
+    def _roles(self) -> Tuple[int, int]:
+        """Return the role byte of this party and of its peer."""
+        if self._is_initiator:
+            return ROLE_INITIATOR, ROLE_RESPONDER
+        return ROLE_RESPONDER, ROLE_INITIATOR
+
     def initiate_ratchet(self) -> RatchetMessage:
         """Initiate a hybrid PQ ratchet with Dilithium signature (Section 12.2)."""
         with self._lock:
@@ -278,9 +291,10 @@ class Session:
             # Generate new X25519 key pair
             self._ecdh_pub, self._ecdh_priv = generate_x25519_keypair()
             
-            # Sign: context || KEMPub || ECDHPub
-            to_sign = SIG_CONTEXT + self._kem_pub + self._ecdh_pub
-            
+            # Sign both public keys, bound to this session and epoch so the
+            # signed message cannot be replayed in another session or epoch
+            to_sign = _ratchet_signed_data(self._session_id, self._epoch, self._kem_pub, self._ecdh_pub)
+
             signature = Dilithium3.sign(self._id_priv, to_sign)
             
             return RatchetMessage(
@@ -296,9 +310,9 @@ class Session:
             if msg.pub_key is None or msg.sig is None or msg.ecdh_pub is None:
                 raise KemError("Missing public key, signature, or ECDH key in ratchet message")
             
-            # Verify signature over SigContext || KEMPub || ECDHPub
-            to_verify = SIG_CONTEXT + msg.pub_key + msg.ecdh_pub
-            
+            # Verify signature over SessionID || Epoch || KEMPub || ECDHPub
+            to_verify = _ratchet_signed_data(self._session_id, self._epoch, msg.pub_key, msg.ecdh_pub)
+
             if not Dilithium3.verify(self._peer_id, to_verify, msg.sig):
                 raise InvalidRatchetSignature("Ratchet signature verification failed")
             
@@ -311,9 +325,11 @@ class Session:
             # X25519 key agreement
             ss_ecdh = x25519_shared_secret(ecdh_priv, msg.ecdh_pub)
             
-            # Derive hybrid shared secret
-            ss_hybrid = derive_hybrid_shared_secret(ss_pq, ss_ecdh)
-            
+            # Derive hybrid shared secret, bound to the public values of the exchange
+            ss_hybrid = derive_hybrid_shared_secret(
+                ss_pq, ss_ecdh, kem_context(msg.pub_key, msg.ecdh_pub, ciphertext, ecdh_pub)
+            )
+
             # Apply ratchet with hybrid shared secret (responder)
             self._apply_ratchet(ss_hybrid, as_initiator=False)
             
@@ -336,9 +352,11 @@ class Session:
             # X25519 key agreement with responder's ephemeral public key
             ss_ecdh = x25519_shared_secret(self._ecdh_priv, msg.ecdh_pub)
             
-            # Derive hybrid shared secret
-            ss_hybrid = derive_hybrid_shared_secret(ss_pq, ss_ecdh)
-            
+            # Derive hybrid shared secret, bound to the public values of the exchange
+            ss_hybrid = derive_hybrid_shared_secret(
+                ss_pq, ss_ecdh, kem_context(self._kem_pub, self._ecdh_pub, msg.ct, msg.ecdh_pub)
+            )
+
             self._apply_ratchet(ss_hybrid, as_initiator=True)
     
     @property
@@ -361,39 +379,47 @@ class Session:
     # Ko Enhancement Protocol (Section 7.1)
     # =========================================================================
     
-    def ko_start_enhancement(self, ss: bytes) -> KoCommitMessage:
+    def ko_start_enhancement(self) -> KoCommitMessage:
         """
         Start Ko enhancement: generate local entropy and create commit message.
-        
-        Args:
-            ss: Original shared secret from handshake (for deriving TK)
-            
+
+        The temporary keys come from the session's own RK and Ko, so the
+        handshake secret does not have to be kept after the initial keys
+        are derived.
+
         Returns:
             Commit message to send to peer
         """
         with self._lock:
             if self._ko_enhanced:
                 raise KoEnhancementError("Ko already enhanced")
-            
+
+            # A second start would encrypt a new commit under the same key and nonce
+            if self._ko_enhancement is not None:
+                raise KoEnhancementError("Ko enhancement already in progress")
+
             # Generate local entropy
             local_entropy = rand_bytes(32)
-            
-            # Derive temporary key
-            tk = derive_ko_commit_key(ss)
-            
+
+            # Derive one temporary key per direction
+            local_role, peer_role = self._roles()
+            tk = derive_ko_commit_key(self._rk, self._ko, local_role, self._epoch)
+            peer_tk = derive_ko_commit_key(self._rk, self._ko, peer_role, self._epoch)
+
             # Create commitment
-            local_commit = commit_entropy(self._session_id, local_entropy)
-            
-            # Encrypt commitment with TK (nonce = 0 for commit)
+            local_commit = commit_entropy(self._session_id, local_role, self._epoch, local_entropy)
+
+            # Encrypt commitment with our TK (nonce = 0 for commit)
             nonce = bytes(12)  # All zeros for commit
             cipher = ChaCha20_Poly1305.new(key=tk, nonce=nonce)
             cipher.update(b"ko-commit")
             commit_ct, tag = cipher.encrypt_and_digest(local_commit)
             commit_ct = commit_ct + tag
-            
+
             # Store state
             self._ko_enhancement = KoEnhancementState(
                 tk=tk,
+                peer_tk=peer_tk,
                 local_entropy=local_entropy,
                 local_commit=local_commit,
             )
@@ -416,11 +442,12 @@ class Session:
             
             state = self._ko_enhancement
             
-            # Decrypt peer's commit
+            # Decrypt peer's commit with the peer's TK. A commit reflected back to
+            # its sender fails here, because it was encrypted under our own TK.
             nonce = bytes(12)  # All zeros for commit
             ct = peer_commit_msg.commit_ct[:-16]
             tag = peer_commit_msg.commit_ct[-16:]
-            cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=nonce)
+            cipher = ChaCha20_Poly1305.new(key=state.peer_tk, nonce=nonce)
             cipher.update(b"ko-commit")
             try:
                 peer_commit = cipher.decrypt_and_verify(ct, tag)
@@ -432,7 +459,7 @@ class Session:
             
             state.peer_commit = peer_commit
             
-            # Create reveal (encrypt our entropy with nonce = 1)
+            # Create reveal (encrypt our entropy with our TK, nonce = 1)
             reveal_nonce = bytes(11) + bytes([1])
             cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=reveal_nonce)
             cipher.update(b"ko-reveal")
@@ -457,11 +484,11 @@ class Session:
             if state.peer_commit is None:
                 raise KoEnhancementError("Peer commit not received")
             
-            # Decrypt peer's reveal
+            # Decrypt peer's reveal with the peer's TK
             reveal_nonce = bytes(11) + bytes([1])
             ct = peer_reveal_msg.reveal_ct[:-16]
             tag = peer_reveal_msg.reveal_ct[-16:]
-            cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=reveal_nonce)
+            cipher = ChaCha20_Poly1305.new(key=state.peer_tk, nonce=reveal_nonce)
             cipher.update(b"ko-reveal")
             try:
                 peer_entropy = cipher.decrypt_and_verify(ct, tag)
@@ -471,8 +498,9 @@ class Session:
             if len(peer_entropy) != 32:
                 raise KoEnhancementError("Invalid reveal length")
             
-            # Verify commit
-            if not verify_commit(self._session_id, peer_entropy, state.peer_commit):
+            # Verify commit against the peer's role
+            _, peer_role = self._roles()
+            if not verify_commit(self._session_id, peer_role, self._epoch, peer_entropy, state.peer_commit):
                 raise KoCommitMismatch("Ko commit verification failed")
             
             # Determine initiator/responder entropy order
@@ -511,28 +539,33 @@ class Session:
             if not self._pending_ko_reenhance:
                 raise KoEnhancementError("Ko re-enhancement not needed")
             
-            if self._last_shared_secret is None:
-                raise KoEnhancementError("No shared secret available for re-enhancement")
-            
+            # A second start would encrypt a new commit under the same key and nonce
+            if self._ko_enhancement is not None:
+                raise KoEnhancementError("Ko enhancement already in progress")
+
             # Generate local entropy
             local_entropy = rand_bytes(32)
-            
-            # Derive temporary key from the ratchet shared secret
-            tk = derive_ko_commit_key(self._last_shared_secret)
-            
+
+            # Derive one temporary key per direction from the current RK and Ko,
+            # which chain every earlier secret of the session
+            local_role, peer_role = self._roles()
+            tk = derive_ko_commit_key(self._rk, self._ko, local_role, self._epoch)
+            peer_tk = derive_ko_commit_key(self._rk, self._ko, peer_role, self._epoch)
+
             # Create commitment
-            local_commit = commit_entropy(self._session_id, local_entropy)
-            
-            # Encrypt commitment with TK (nonce = 0 for commit)
+            local_commit = commit_entropy(self._session_id, local_role, self._epoch, local_entropy)
+
+            # Encrypt commitment with our TK (nonce = 0 for commit)
             nonce = bytes(12)
             cipher = ChaCha20_Poly1305.new(key=tk, nonce=nonce)
             cipher.update(b"ko-reenhance-commit")
             commit_ct, tag = cipher.encrypt_and_digest(local_commit)
             commit_ct = commit_ct + tag
-            
+
             # Store state
             self._ko_enhancement = KoEnhancementState(
                 tk=tk,
+                peer_tk=peer_tk,
                 local_entropy=local_entropy,
                 local_commit=local_commit,
             )
@@ -547,11 +580,11 @@ class Session:
             
             state = self._ko_enhancement
             
-            # Decrypt peer's commit
+            # Decrypt peer's commit with the peer's TK
             nonce = bytes(12)
             ct = peer_commit_msg.commit_ct[:-16]
             tag = peer_commit_msg.commit_ct[-16:]
-            cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=nonce)
+            cipher = ChaCha20_Poly1305.new(key=state.peer_tk, nonce=nonce)
             cipher.update(b"ko-reenhance-commit")
             try:
                 peer_commit = cipher.decrypt_and_verify(ct, tag)
@@ -563,7 +596,7 @@ class Session:
             
             state.peer_commit = peer_commit
             
-            # Create reveal (encrypt our entropy with nonce = 1)
+            # Create reveal (encrypt our entropy with our TK, nonce = 1)
             reveal_nonce = bytes(11) + bytes([1])
             cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=reveal_nonce)
             cipher.update(b"ko-reenhance-reveal")
@@ -583,11 +616,11 @@ class Session:
             if state.peer_commit is None:
                 raise KoEnhancementError("Peer commit not received")
             
-            # Decrypt peer's reveal
+            # Decrypt peer's reveal with the peer's TK
             reveal_nonce = bytes(11) + bytes([1])
             ct = peer_reveal_msg.reveal_ct[:-16]
             tag = peer_reveal_msg.reveal_ct[-16:]
-            cipher = ChaCha20_Poly1305.new(key=state.tk, nonce=reveal_nonce)
+            cipher = ChaCha20_Poly1305.new(key=state.peer_tk, nonce=reveal_nonce)
             cipher.update(b"ko-reenhance-reveal")
             try:
                 peer_entropy = cipher.decrypt_and_verify(ct, tag)
@@ -597,8 +630,9 @@ class Session:
             if len(peer_entropy) != 32:
                 raise KoEnhancementError("Invalid reveal length")
             
-            # Verify commit
-            if not verify_commit(self._session_id, peer_entropy, state.peer_commit):
+            # Verify commit against the peer's role
+            _, peer_role = self._roles()
+            if not verify_commit(self._session_id, peer_role, self._epoch, peer_entropy, state.peer_commit):
                 raise KoCommitMismatch("Ko re-enhancement commit verification failed")
             
             # Determine initiator/responder entropy order
@@ -617,4 +651,17 @@ class Session:
             self._ko_enhancement = None
             self._last_ko_enhanced_epoch = self._epoch
             self._pending_ko_reenhance = False
-            self._last_shared_secret = None
+
+    # =========================================================================
+    # Resumption PSK (Section 7.3)
+    # =========================================================================
+
+    def export_resumption_psk(self) -> bytes:
+        """
+        Export a secret for use as the PSK of a later session with the same peer.
+
+        Both parties must call it at the same point of the session (same epoch,
+        same Ko enhancement state) to obtain the same value.
+        """
+        with self._lock:
+            return derive_resumption_psk(self._rk, self._ko)

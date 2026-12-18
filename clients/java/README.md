@@ -58,11 +58,11 @@ byte[] ssAlice = encapResult[0];
 byte[] ct = encapResult[1];
 byte[] ssBob = Handshake.responderDecapsulate(kemKeysB[1], ct);
 
-// Derive session keys
-byte[][] keysAlice = Kdf.deriveInitialKeys(ssAlice);
+// Derive session keys (second argument: optional 32-byte pre-shared key, null for none)
+byte[][] keysAlice = Kdf.deriveInitialKeys(ssAlice, null);
 byte[][] chainKeysAlice = Kdf.initChainKeys(keysAlice[0], keysAlice[1]);
 
-byte[][] keysBob = Kdf.deriveInitialKeys(ssBob);
+byte[][] keysBob = Kdf.deriveInitialKeys(ssBob, null);
 byte[][] chainKeysBob = Kdf.initChainKeys(keysBob[0], keysBob[1]);
 
 // Create sessions

@@ -9,6 +9,7 @@ import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.crystals.kyber.*;
 
+import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.concurrent.locks.ReentrantLock;
@@ -48,7 +49,6 @@ public class Session {
     private Types.ParanoidConfig paranoidConfig;
     private long lastKoEnhancedEpoch;
     private boolean pendingKoReenhance;
-    private byte[] lastSharedSecret;
 
     public Session(
             int sessionId,
@@ -90,7 +90,6 @@ public class Session {
         this.paranoidConfig = new Types.ParanoidConfig();
         this.lastKoEnhancedEpoch = 0;
         this.pendingKoReenhance = false;
-        this.lastSharedSecret = null;
     }
 
     /**
@@ -139,7 +138,6 @@ public class Session {
         this.paranoidConfig = new Types.ParanoidConfig();
         this.lastKoEnhancedEpoch = 0;
         this.pendingKoReenhance = false;
-        this.lastSharedSecret = null;
     }
 
     public void setParanoidMode(Types.ParanoidConfig config) throws Dice52Exception.ConfigError {
@@ -198,7 +196,7 @@ public class Session {
                 throw new Dice52Exception.EpochExhausted("Epoch exhausted: rekey required");
             }
 
-            byte[][] ckMk = Kdf.ckToMk(cks, ko, ns, (byte) 0, rk);
+            byte[][] ckMk = Kdf.ckToMk(cks, ko, ns, (byte) 0);
             cks = ckMk[0];
             byte[] mk = ckMk[1];
 
@@ -240,7 +238,7 @@ public class Session {
             }
 
             // Derive MK using message number from header
-            byte[][] ckMk = Kdf.ckToMk(ckr, ko, header.msgNum, (byte) 0, rk);
+            byte[][] ckMk = Kdf.ckToMk(ckr, ko, header.msgNum, (byte) 0);
             ckr = ckMk[0];
             byte[] mk = ckMk[1];
 
@@ -259,12 +257,11 @@ public class Session {
     }
 
     private void applyRatchet(byte[] ss, boolean asInitiator) {
-        // RK = HKDF(RK || SS || Ko, "Dice52-RK-Ratchet")
-        byte[] combined = Kdf.concat(rk, ss, ko);
-        rk = Kdf.hkdfExpand(combined, Constants.RK_RATCHET_INFO);
-
-        // Ko = HKDF(RK, "Dice52-Ko")
-        ko = Kdf.hkdfExpand(rk, Constants.KO_INFO);
+        // The old Ko keys both derivations, so entropy that entered through Ko
+        // (PSK, commit-reveal contributions) carries into the new RK and Ko.
+        byte[] newRk = Kdf.ratchetRk(rk, ss, ko);
+        ko = Kdf.deriveKo(newRk, ko);
+        rk = newRk;
 
         // Reinitialize chain keys
         byte[][] chainKeys = Kdf.initChainKeys(rk, ko);
@@ -286,9 +283,29 @@ public class Session {
             long epochsSinceLastEnhance = epoch - lastKoEnhancedEpoch;
             if (epochsSinceLastEnhance >= paranoidConfig.koReenhanceInterval) {
                 pendingKoReenhance = true;
-                lastSharedSecret = ss.clone();
             }
         }
+    }
+
+    // Role byte of this party in the Ko commit-reveal exchange
+    private byte localRole() {
+        return isInitiator ? Constants.ROLE_INITIATOR : Constants.ROLE_RESPONDER;
+    }
+
+    // Role byte of the peer in the Ko commit-reveal exchange
+    private byte peerRole() {
+        return isInitiator ? Constants.ROLE_RESPONDER : Constants.ROLE_INITIATOR;
+    }
+
+    /**
+     * Build the data signed by a ratchet initiator (Section 12.2):
+     * "Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KEMPub || ECDHPub
+     */
+    private static byte[] ratchetSignedData(int sessionId, long epoch, byte[] kemPub, byte[] ecdhPub) {
+        ByteBuffer buf = ByteBuffer.allocate(4 + 8);
+        buf.putInt(sessionId);
+        buf.putLong(epoch);
+        return Kdf.concat(Constants.SIG_CONTEXT_RATCHET, buf.array(), kemPub, ecdhPub);
     }
 
     /**
@@ -311,8 +328,9 @@ public class Session {
             byte[] pubKeyBytes = kemPub.getEncoded();
             byte[] ecdhPubBytes = ecdhPub.getEncoded();
 
-            // Sign: context || KEMPub || ECDHPub
-            byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT, pubKeyBytes, ecdhPubBytes);
+            // Sign both public keys, bound to this session and epoch so the
+            // signed message cannot be replayed in another session or epoch
+            byte[] toSign = ratchetSignedData(sessionId, epoch, pubKeyBytes, ecdhPubBytes);
 
             DilithiumSigner signer = new DilithiumSigner();
             signer.init(true, idPriv);
@@ -335,8 +353,8 @@ public class Session {
                 throw new Dice52Exception.KemError("Missing public key, signature, or ECDH key");
             }
 
-            // Verify signature over SigContext || KEMPub || ECDHPub
-            byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT, msg.pubKey, msg.ecdhPub);
+            // Verify signature over SessionID || Epoch || KEMPub || ECDHPub
+            byte[] toVerify = ratchetSignedData(sessionId, epoch, msg.pubKey, msg.ecdhPub);
 
             DilithiumSigner verifier = new DilithiumSigner();
             verifier.init(false, peerId);
@@ -361,13 +379,15 @@ public class Session {
             // X25519 key agreement
             byte[] ssEcdh = Handshake.x25519SharedSecret(respEcdhPriv, peerEcdhPub);
 
-            // Derive hybrid shared secret
-            byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encap.getSecret(), ssEcdh);
+            // Derive hybrid shared secret, bound to the public values of the exchange
+            byte[] respEcdhPubBytes = respEcdhPub.getEncoded();
+            byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encap.getSecret(), ssEcdh,
+                    Kdf.kemContext(msg.pubKey, msg.ecdhPub, encap.getEncapsulation(), respEcdhPubBytes));
 
             // Apply ratchet with hybrid shared secret (responder)
             applyRatchet(ssHybrid, false);
 
-            return new Types.RatchetMessage(null, respEcdhPub.getEncoded(), null, encap.getEncapsulation());
+            return new Types.RatchetMessage(null, respEcdhPubBytes, null, encap.getEncapsulation());
         } finally {
             lock.unlock();
         }
@@ -391,8 +411,9 @@ public class Session {
             X25519PublicKeyParameters peerEcdhPub = new X25519PublicKeyParameters(msg.ecdhPub, 0);
             byte[] ssEcdh = Handshake.x25519SharedSecret(ecdhPriv, peerEcdhPub);
 
-            // Derive hybrid shared secret
-            byte[] ssHybrid = Kdf.deriveHybridSharedSecret(ssPq, ssEcdh);
+            // Derive hybrid shared secret, bound to the public values of the exchange
+            byte[] ssHybrid = Kdf.deriveHybridSharedSecret(ssPq, ssEcdh,
+                    Kdf.kemContext(kemPub.getEncoded(), ecdhPub.getEncoded(), msg.ct, msg.ecdhPub));
 
             applyRatchet(ssHybrid, true); // Initiator
         } finally {
@@ -428,30 +449,39 @@ public class Session {
 
     /**
      * Start Ko enhancement: generate local entropy and create commit message.
+     * The temporary keys come from the session's own RK and Ko, so the handshake
+     * secret does not have to be kept after the initial keys are derived.
      */
-    public Types.KoCommitMessage koStartEnhancement(byte[] ss) throws Dice52Exception.KoEnhancementError {
+    public Types.KoCommitMessage koStartEnhancement() throws Dice52Exception.KoEnhancementError {
         lock.lock();
         try {
             if (koEnhanced) {
                 throw new Dice52Exception.KoEnhancementError("Ko already enhanced");
             }
 
+            // A second start would encrypt a new commit under the same key and nonce
+            if (koEnhancement != null) {
+                throw new Dice52Exception.KoEnhancementError("Ko enhancement already in progress");
+            }
+
             // Generate local entropy
             byte[] localEntropy = Crypto.randBytes(32);
 
-            // Derive temporary key
-            byte[] tk = Kdf.deriveKoCommitKey(ss);
+            // Derive one temporary key per direction
+            byte[] tk = Kdf.deriveKoCommitKey(rk, ko, localRole(), epoch);
+            byte[] peerTk = Kdf.deriveKoCommitKey(rk, ko, peerRole(), epoch);
 
             // Create commitment
-            byte[] localCommit = Kdf.commitEntropy(sessionId, localEntropy);
+            byte[] localCommit = Kdf.commitEntropy(sessionId, localRole(), epoch, localEntropy);
 
-            // Encrypt commitment with TK (nonce = 0 for commit)
+            // Encrypt commitment with our TK (nonce = 0 for commit)
             byte[] nonce = new byte[12];
             byte[] commitCt = encryptWithAead(tk, nonce, "ko-commit".getBytes(), localCommit);
 
             // Store state
             koEnhancement = new Types.KoEnhancementState();
             koEnhancement.tk = tk;
+            koEnhancement.peerTk = peerTk;
             koEnhancement.localEntropy = localEntropy;
             koEnhancement.localCommit = localCommit;
 
@@ -472,9 +502,10 @@ public class Session {
                 throw new Dice52Exception.KoEnhancementError("Enhancement not started");
             }
 
-            // Decrypt peer's commit
+            // Decrypt peer's commit with the peer's TK. A commit reflected back to
+            // its sender fails here, because it was encrypted under our own TK.
             byte[] nonce = new byte[12];
-            byte[] peerCommit = decryptWithAead(koEnhancement.tk, nonce,
+            byte[] peerCommit = decryptWithAead(koEnhancement.peerTk, nonce,
                     "ko-commit".getBytes(), peerCommitMsg.commitCt);
 
             if (peerCommit.length != 32) {
@@ -483,7 +514,7 @@ public class Session {
 
             koEnhancement.peerCommit = peerCommit;
 
-            // Create reveal (encrypt our entropy with nonce = 1)
+            // Create reveal (encrypt our entropy with our TK, nonce = 1)
             byte[] revealNonce = new byte[12];
             revealNonce[11] = 1;
             byte[] revealCt = encryptWithAead(koEnhancement.tk, revealNonce,
@@ -510,18 +541,18 @@ public class Session {
                 throw new Dice52Exception.KoEnhancementError("Peer commit not received");
             }
 
-            // Decrypt peer's reveal
+            // Decrypt peer's reveal with the peer's TK
             byte[] revealNonce = new byte[12];
             revealNonce[11] = 1;
-            byte[] peerEntropy = decryptWithAead(koEnhancement.tk, revealNonce,
+            byte[] peerEntropy = decryptWithAead(koEnhancement.peerTk, revealNonce,
                     "ko-reveal".getBytes(), peerRevealMsg.revealCt);
 
             if (peerEntropy.length != 32) {
                 throw new Dice52Exception.KoEnhancementError("Invalid reveal length");
             }
 
-            // Verify commit
-            if (!Kdf.verifyCommit(sessionId, peerEntropy, koEnhancement.peerCommit)) {
+            // Verify commit against the peer's role
+            if (!Kdf.verifyCommit(sessionId, peerRole(), epoch, peerEntropy, koEnhancement.peerCommit)) {
                 throw new Dice52Exception.KoCommitMismatch("Ko commit verification failed");
             }
 
@@ -569,20 +600,23 @@ public class Session {
                 throw new Dice52Exception.KoEnhancementError("Ko re-enhancement not needed");
             }
 
-            if (lastSharedSecret == null) {
-                throw new Dice52Exception.KoEnhancementError("No shared secret available");
+            // A second start would encrypt a new commit under the same key and nonce
+            if (koEnhancement != null) {
+                throw new Dice52Exception.KoEnhancementError("Ko enhancement already in progress");
             }
 
             // Generate local entropy
             byte[] localEntropy = Crypto.randBytes(32);
 
-            // Derive temporary key
-            byte[] tk = Kdf.deriveKoCommitKey(lastSharedSecret);
+            // Derive one temporary key per direction from the current RK and Ko,
+            // which chain every earlier secret of the session
+            byte[] tk = Kdf.deriveKoCommitKey(rk, ko, localRole(), epoch);
+            byte[] peerTk = Kdf.deriveKoCommitKey(rk, ko, peerRole(), epoch);
 
             // Create commitment
-            byte[] localCommit = Kdf.commitEntropy(sessionId, localEntropy);
+            byte[] localCommit = Kdf.commitEntropy(sessionId, localRole(), epoch, localEntropy);
 
-            // Encrypt commitment
+            // Encrypt commitment with our TK (nonce = 0 for commit)
             byte[] nonce = new byte[12];
             byte[] commitCt = encryptWithAead(tk, nonce,
                     "ko-reenhance-commit".getBytes(), localCommit);
@@ -590,6 +624,7 @@ public class Session {
             // Store state
             koEnhancement = new Types.KoEnhancementState();
             koEnhancement.tk = tk;
+            koEnhancement.peerTk = peerTk;
             koEnhancement.localEntropy = localEntropy;
             koEnhancement.localCommit = localCommit;
 
@@ -610,9 +645,9 @@ public class Session {
                 throw new Dice52Exception.KoEnhancementError("Re-enhancement not started");
             }
 
-            // Decrypt peer's commit
+            // Decrypt peer's commit with the peer's TK
             byte[] nonce = new byte[12];
-            byte[] peerCommit = decryptWithAead(koEnhancement.tk, nonce,
+            byte[] peerCommit = decryptWithAead(koEnhancement.peerTk, nonce,
                     "ko-reenhance-commit".getBytes(), peerCommitMsg.commitCt);
 
             if (peerCommit.length != 32) {
@@ -621,7 +656,7 @@ public class Session {
 
             koEnhancement.peerCommit = peerCommit;
 
-            // Create reveal
+            // Create reveal (encrypt our entropy with our TK, nonce = 1)
             byte[] revealNonce = new byte[12];
             revealNonce[11] = 1;
             byte[] revealCt = encryptWithAead(koEnhancement.tk, revealNonce,
@@ -648,18 +683,18 @@ public class Session {
                 throw new Dice52Exception.KoEnhancementError("Peer commit not received");
             }
 
-            // Decrypt peer's reveal
+            // Decrypt peer's reveal with the peer's TK
             byte[] revealNonce = new byte[12];
             revealNonce[11] = 1;
-            byte[] peerEntropy = decryptWithAead(koEnhancement.tk, revealNonce,
+            byte[] peerEntropy = decryptWithAead(koEnhancement.peerTk, revealNonce,
                     "ko-reenhance-reveal".getBytes(), peerRevealMsg.revealCt);
 
             if (peerEntropy.length != 32) {
                 throw new Dice52Exception.KoEnhancementError("Invalid reveal length");
             }
 
-            // Verify commit
-            if (!Kdf.verifyCommit(sessionId, peerEntropy, koEnhancement.peerCommit)) {
+            // Verify commit against the peer's role
+            if (!Kdf.verifyCommit(sessionId, peerRole(), epoch, peerEntropy, koEnhancement.peerCommit)) {
                 throw new Dice52Exception.KoCommitMismatch("Ko re-enhancement commit verification failed");
             }
 
@@ -681,8 +716,24 @@ public class Session {
             koEnhancement = null;
             lastKoEnhancedEpoch = epoch;
             pendingKoReenhance = false;
-            Crypto.zeroBytes(lastSharedSecret);
-            lastSharedSecret = null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // =========================================================================
+    // Resumption PSK (Section 7.3)
+    // =========================================================================
+
+    /**
+     * Export a secret for use as the PSK of a later session with the same peer.
+     * Both parties must call it at the same point of the session (same epoch,
+     * same Ko enhancement state) to obtain the same value.
+     */
+    public byte[] exportResumptionPsk() {
+        lock.lock();
+        try {
+            return Kdf.deriveResumptionPsk(rk, ko);
         } finally {
             lock.unlock();
         }

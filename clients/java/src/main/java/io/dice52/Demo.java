@@ -51,30 +51,39 @@ public class Demo {
         DilithiumPublicKeyParameters idPubB = (DilithiumPublicKeyParameters) idKeysB.getPublic();
         DilithiumPrivateKeyParameters idPrivB = (DilithiumPrivateKeyParameters) idKeysB.getPrivate();
 
-        // Alice performs hybrid encapsulation to Bob's public keys (Kyber + X25519)
-        System.out.println("\nAlice performing hybrid encapsulation to Bob's public keys...");
-        Handshake.HybridEncapsulationResult hybridResult = Handshake.initiatorHybridEncapsulate(kemPubB, ecdhPubB);
-        byte[] ssAlice = hybridResult.hybridSharedSecret;
+        // Section 4.1: Bob signs his prekeys with his identity key
+        System.out.println("\nBob signing his prekeys...");
+        byte[] prekeySig = Handshake.signPrekeys(idPrivB, kemPubB, ecdhPubB);
 
-        // Bob performs hybrid decapsulation
-        System.out.println("Bob performing hybrid decapsulation...");
-        X25519PublicKeyParameters aliceEcdhPub = new X25519PublicKeyParameters(hybridResult.ecdhPub, 0);
-        byte[] ssBob = Handshake.responderHybridDecapsulate(kemPrivB, ecdhPrivB, hybridResult.kyberCiphertext,
-                hybridResult.ecdhPub);
+        // Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
+        // (Kyber + X25519) and signs the handshake transcript
+        System.out.println("Alice performing authenticated hybrid handshake...");
+        Handshake.HandshakeResult hsResult = Handshake.initiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB,
+                idPrivA, idPubA);
+        byte[] ssAlice = hsResult.sharedSecret;
+
+        // Section 6.3: Bob verifies Alice's signature and decapsulates
+        System.out.println("Bob verifying and completing the handshake...");
+        byte[] ssBob = Handshake.responderHandshake(hsResult.message, kemPrivB, kemPubB, ecdhPrivB, ecdhPubB,
+                idPubA, idPubB);
 
         // Verify shared secrets match
         if (!java.util.Arrays.equals(ssAlice, ssBob)) {
-            throw new RuntimeException("Hybrid shared secrets don't match!");
+            throw new RuntimeException("Handshake secrets don't match!");
         }
-        System.out.println("✓ Hybrid shared secrets match!");
+        System.out.println("✓ Handshake secrets match!");
 
-        // Derive initial keys
-        System.out.println("\nDeriving initial keys...");
-        byte[][] keysAlice = Kdf.deriveInitialKeys(ssAlice);
+        // Section 7: Derive RK and Ko. The pre-shared key seeds Ko, so the
+        // session stays secret even if the hybrid KEM is broken. In a real
+        // deployment it is exchanged out of band at pairing, or exported from
+        // an earlier session with exportResumptionPsk.
+        System.out.println("\nDeriving initial keys (Ko seeded by a pre-shared key)...");
+        byte[] psk = Crypto.randBytes(Constants.PSK_LEN);
+        byte[][] keysAlice = Kdf.deriveInitialKeys(ssAlice, psk);
         byte[] rkAlice = keysAlice[0];
         byte[] koAlice = keysAlice[1];
 
-        byte[][] keysBob = Kdf.deriveInitialKeys(ssBob);
+        byte[][] keysBob = Kdf.deriveInitialKeys(ssBob, psk);
         byte[] rkBob = keysBob[0];
         byte[] koBob = keysBob[1];
 
@@ -122,6 +131,17 @@ public class Demo {
                 idPubA,
                 false // Bob is responder
         );
+
+        // Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
+        // its own direction key, so neither party can choose Ko alone.
+        System.out.println("\n--- Ko Enhancement ---");
+        Types.KoCommitMessage aliceCommit = alice.koStartEnhancement();
+        Types.KoCommitMessage bobCommit = bob.koStartEnhancement();
+        Types.KoRevealMessage aliceReveal = alice.koProcessCommit(bobCommit);
+        Types.KoRevealMessage bobReveal = bob.koProcessCommit(aliceCommit);
+        alice.koFinalize(bobReveal);
+        bob.koFinalize(aliceReveal);
+        System.out.println("✓ Ko enhanced with entropy from both parties");
 
         // Exchange messages
         System.out.println("\n--- Message Exchange ---");

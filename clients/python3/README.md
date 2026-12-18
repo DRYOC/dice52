@@ -46,27 +46,48 @@ from dice52 import (
     Session,
     generate_kem_keypair,
     generate_signing_keypair,
-    initiator_encapsulate,
-    responder_decapsulate,
+    generate_x25519_keypair,
+    sign_prekeys,
+    initiator_handshake,
+    responder_handshake,
     derive_initial_keys,
     init_chain_keys,
+    rand_bytes,
+    PSK_LEN,
 )
 
 # Generate key pairs
 kem_pub_a, kem_priv_a = generate_kem_keypair()
 kem_pub_b, kem_priv_b = generate_kem_keypair()
+ecdh_pub_a, ecdh_priv_a = generate_x25519_keypair()
+ecdh_pub_b, ecdh_priv_b = generate_x25519_keypair()
 id_pub_a, id_priv_a = generate_signing_keypair()
 id_pub_b, id_priv_b = generate_signing_keypair()
 
-# Key exchange
-ss_alice, ct = initiator_encapsulate(kem_pub_b)
-ss_bob = responder_decapsulate(kem_priv_b, ct)
+# Bob signs his prekeys with his identity key
+prekey_sig = sign_prekeys(id_priv_b, kem_pub_b, ecdh_pub_b)
+
+# Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+# and signs the handshake transcript
+hs_msg, ss_alice, _ = initiator_handshake(
+    kem_pub_b, ecdh_pub_b, prekey_sig, id_pub_b, id_priv_a, id_pub_a
+)
+
+# Bob verifies Alice's signature and derives the same handshake secret
+ss_bob = responder_handshake(
+    hs_msg, kem_priv_b, kem_pub_b, ecdh_priv_b, ecdh_pub_b, id_pub_a, id_pub_b
+)
+
+# Pre-shared key that seeds Ko. Both sides already hold it: exchanged out
+# of band, or exported from an earlier session with export_resumption_psk.
+# Omit it to run without one.
+psk = rand_bytes(PSK_LEN)
 
 # Derive session keys
-rk_alice, ko_alice = derive_initial_keys(ss_alice)
+rk_alice, ko_alice = derive_initial_keys(ss_alice, psk)
 cks_alice, ckr_alice = init_chain_keys(rk_alice, ko_alice)
 
-rk_bob, ko_bob = derive_initial_keys(ss_bob)
+rk_bob, ko_bob = derive_initial_keys(ss_bob, psk)
 cks_bob, ckr_bob = init_chain_keys(rk_bob, ko_bob)
 
 # Create sessions
@@ -82,6 +103,9 @@ alice = Session(
     id_priv=id_priv_a,
     peer_id=id_pub_b,
     is_initiator=True,
+    ecdh_pub=ecdh_pub_a,
+    ecdh_priv=ecdh_priv_a,
+    peer_ecdh_pub=ecdh_pub_b,
 )
 
 bob = Session(
@@ -96,7 +120,18 @@ bob = Session(
     id_priv=id_priv_b,
     peer_id=id_pub_a,
     is_initiator=False,
+    ecdh_pub=ecdh_pub_b,
+    ecdh_priv=ecdh_priv_b,
+    peer_ecdh_pub=ecdh_pub_a,
 )
+
+# Ko enhancement: mix fresh randomness from both parties into Ko
+alice_commit = alice.ko_start_enhancement()
+bob_commit = bob.ko_start_enhancement()
+alice_reveal = alice.ko_process_commit(bob_commit)
+bob_reveal = bob.ko_process_commit(alice_commit)
+alice.ko_finalize(bob_reveal)
+bob.ko_finalize(alice_reveal)
 
 # Send messages
 msg = alice.send(b"Hello, quantum-safe world!")

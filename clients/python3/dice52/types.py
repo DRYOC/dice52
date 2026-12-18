@@ -6,26 +6,34 @@ import json
 
 
 # Protocol version
-VERSION: int = 1
+VERSION: int = 2
 
 # Key length in bytes
 KEY_LEN: int = 32
 
+# Required length of a pre-shared key (Section 7)
+PSK_LEN: int = 32
+
 # Section 14: Default maximum messages per epoch
 DEFAULT_MAX_MESSAGES_PER_EPOCH: int = 33
 
-# Protocol-specified info strings (Section 8, 9, 10)
+# Protocol-specified info strings (Section 7, 8, 9)
 RK_INFO: bytes = b"Dice52-RK"
 KO_INFO: bytes = b"Dice52-Ko"
 CKS_INFO: bytes = b"Dice52-CKs"
 CKR_INFO: bytes = b"Dice52-CKr"
 MK_INFO: bytes = b"Dice52-MK"
 
-# Ratchet info (Section 13)
+# Ratchet info (Section 12)
 RK_RATCHET_INFO: bytes = b"Dice52-RK-Ratchet"
 
-# Hybrid KEM info string (Section 3.4)
+# Hybrid KEM info strings (Section 3.1, 3.4)
 HYBRID_SS_INFO: bytes = b"Dice52-Hybrid-SS"
+KEM_CONTEXT_INFO: bytes = b"Dice52-KEM-Context"
+
+# Handshake transcript binding (Section 6.4)
+TRANSCRIPT_INFO: bytes = b"Dice52-Transcript"
+HANDSHAKE_SS_INFO: bytes = b"Dice52-Handshake-SS"
 
 # X25519 key sizes
 X25519_PUBLIC_KEY_SIZE: int = 32
@@ -36,8 +44,21 @@ KO_COMMIT_PREFIX: bytes = b"Dice52-Ko-Commit"
 KO_COMMIT_KEY_INFO: bytes = b"Dice52-Ko-CommitKey"
 KO_ENHANCED_INFO: bytes = b"Dice52-Ko-Enhanced"
 
-# Signature context (Section 4)
+# Resumption PSK export (Section 7.3)
+RESUMPTION_PSK_INFO: bytes = b"Dice52-Resumption-PSK"
+
+# Signature context (Section 4). Every signature uses the context
+# followed by a purpose label, so a signature made for one purpose
+# is never valid for another.
 SIG_CONTEXT: bytes = b"Dice52-PQ-Signature"
+SIG_CONTEXT_PREKEY: bytes = SIG_CONTEXT + b"/prekey"
+SIG_CONTEXT_HANDSHAKE: bytes = SIG_CONTEXT + b"/handshake"
+SIG_CONTEXT_RATCHET: bytes = SIG_CONTEXT + b"/ratchet"
+
+# Role bytes that separate the two directions of the Ko
+# commit-reveal exchange (Section 7.1)
+ROLE_INITIATOR: int = 0x01
+ROLE_RESPONDER: int = 0x02
 
 
 @dataclass
@@ -73,7 +94,7 @@ class HandshakeMessage:
     
     kyber_ct: bytes  # Kyber ciphertext
     ecdh_pub: bytes  # X25519 ephemeral public key (32 bytes)
-    sig: bytes  # Dilithium signature over kyber_ct || ecdh_pub
+    sig: bytes  # Dilithium signature over the handshake transcript hash (Section 6.4)
 
 
 @dataclass
@@ -90,7 +111,7 @@ class RatchetMessage:
     
     pub_key: Optional[bytes] = None  # New KEM public key (for initiator)
     ecdh_pub: Optional[bytes] = None  # X25519 public key (32 bytes)
-    sig: Optional[bytes] = None  # Dilithium signature over pub_key || ecdh_pub
+    sig: Optional[bytes] = None  # Dilithium signature over session ID || epoch || pub_key || ecdh_pub
     ct: Optional[bytes] = None  # KEM ciphertext (for responder)
 
 
@@ -142,7 +163,8 @@ class KoRevealMessage:
 class KoEnhancementState:
     """State for Ko enhancement protocol."""
     
-    tk: bytes  # Temporary key for commit/reveal encryption
+    tk: bytes  # Temporary key for the commit/reveal messages we send
+    peer_tk: bytes  # Temporary key for the commit/reveal messages we receive
     local_entropy: bytes  # Our local entropy
     local_commit: bytes  # Our commitment
     peer_commit: Optional[bytes] = None  # Peer's commitment (set after receiving)
@@ -153,6 +175,8 @@ class KoEnhancementState:
         # Note: Python doesn't guarantee memory clearing, but we overwrite anyway
         if self.tk:
             self.tk = bytes(len(self.tk))
+        if self.peer_tk:
+            self.peer_tk = bytes(len(self.peer_tk))
         if self.local_entropy:
             self.local_entropy = bytes(len(self.local_entropy))
         if self.local_commit:

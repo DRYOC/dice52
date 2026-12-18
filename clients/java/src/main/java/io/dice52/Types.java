@@ -51,7 +51,7 @@ public class Types {
     public static class HandshakeMessage {
         public byte[] kyberCt; // Kyber ciphertext
         public byte[] ecdhPub; // X25519 ephemeral public key (32 bytes)
-        public byte[] sig; // Signature over kyberCt || ecdhPub
+        public byte[] sig; // Signature over the handshake transcript hash (Section 6.4)
 
         public HandshakeMessage(byte[] kyberCt, byte[] ecdhPub, byte[] sig) {
             this.kyberCt = kyberCt;
@@ -79,7 +79,7 @@ public class Types {
     public static class RatchetMessage {
         public byte[] pubKey; // New KEM public key (for initiator)
         public byte[] ecdhPub; // X25519 public key (32 bytes)
-        public byte[] sig; // Dilithium signature over pubKey || ecdhPub
+        public byte[] sig; // Dilithium signature over sessionId || epoch || pubKey || ecdhPub
         public byte[] ct; // KEM ciphertext (for responder)
 
         public RatchetMessage() {
@@ -151,7 +151,8 @@ public class Types {
      * State for Ko enhancement protocol.
      */
     public static class KoEnhancementState {
-        public byte[] tk; // Temporary key
+        public byte[] tk; // Temporary key for the commit/reveal messages we send
+        public byte[] peerTk; // Temporary key for the commit/reveal messages we receive
         public byte[] localEntropy; // Our local entropy
         public byte[] localCommit; // Our commitment
         public byte[] peerCommit; // Peer's commitment
@@ -160,6 +161,8 @@ public class Types {
         public void zero() {
             if (tk != null)
                 java.util.Arrays.fill(tk, (byte) 0);
+            if (peerTk != null)
+                java.util.Arrays.fill(peerTk, (byte) 0);
             if (localEntropy != null)
                 java.util.Arrays.fill(localEntropy, (byte) 0);
             if (localCommit != null)

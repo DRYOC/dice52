@@ -8,6 +8,10 @@ pub type Result<T> = std::result::Result<T, Dice52Error>;
 /// Errors that can occur during Dice52 operations
 #[derive(Debug, Error)]
 pub enum Dice52Error {
+    /// Prekey signature verification failed
+    #[error("prekey signature invalid")]
+    InvalidPrekeySignature,
+
     /// Handshake signature verification failed
     #[error("handshake signature invalid")]
     InvalidHandshakeSignature,

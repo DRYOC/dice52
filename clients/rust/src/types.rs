@@ -4,20 +4,25 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Protocol version
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
-/// Protocol-specified info strings (Section 8, 9, 10)
+/// Protocol-specified info strings (Section 7, 8, 9)
 pub const RK_INFO: &[u8] = b"Dice52-RK";
 pub const KO_INFO: &[u8] = b"Dice52-Ko";
 pub const CKS_INFO: &[u8] = b"Dice52-CKs";
 pub const CKR_INFO: &[u8] = b"Dice52-CKr";
 pub const MK_INFO: &[u8] = b"Dice52-MK";
 
-/// Ratchet info (Section 13)
+/// Ratchet info (Section 12)
 pub const RK_RATCHET_INFO: &[u8] = b"Dice52-RK-Ratchet";
 
-/// Hybrid KEM info string (Section 3.4)
+/// Hybrid KEM info strings (Section 3.1, 3.4)
 pub const HYBRID_SS_INFO: &[u8] = b"Dice52-Hybrid-SS";
+pub const KEM_CONTEXT_INFO: &[u8] = b"Dice52-KEM-Context";
+
+/// Handshake transcript binding (Section 6.4)
+pub const TRANSCRIPT_INFO: &[u8] = b"Dice52-Transcript";
+pub const HANDSHAKE_SS_INFO: &[u8] = b"Dice52-Handshake-SS";
 
 /// X25519 key sizes
 pub const X25519_PUBLIC_KEY_SIZE: usize = 32;
@@ -28,11 +33,27 @@ pub const KO_COMMIT_PREFIX: &[u8] = b"Dice52-Ko-Commit";
 pub const KO_COMMIT_KEY_INFO: &[u8] = b"Dice52-Ko-CommitKey";
 pub const KO_ENHANCED_INFO: &[u8] = b"Dice52-Ko-Enhanced";
 
-/// Signature context (Section 4)
+/// Resumption PSK export (Section 7.3)
+pub const RESUMPTION_PSK_INFO: &[u8] = b"Dice52-Resumption-PSK";
+
+/// Signature context (Section 4). Every signature uses the context
+/// followed by a purpose label, so a signature made for one purpose
+/// is never valid for another.
 pub const SIG_CONTEXT: &[u8] = b"Dice52-PQ-Signature";
+pub const SIG_CONTEXT_PREKEY: &[u8] = b"Dice52-PQ-Signature/prekey";
+pub const SIG_CONTEXT_HANDSHAKE: &[u8] = b"Dice52-PQ-Signature/handshake";
+pub const SIG_CONTEXT_RATCHET: &[u8] = b"Dice52-PQ-Signature/ratchet";
+
+/// Role bytes that separate the two directions of the Ko
+/// commit-reveal exchange (Section 7.1)
+pub const ROLE_INITIATOR: u8 = 0x01;
+pub const ROLE_RESPONDER: u8 = 0x02;
 
 /// Key length in bytes
 pub const KEY_LEN: usize = 32;
+
+/// Required length of a pre-shared key (Section 7)
+pub const PSK_LEN: usize = 32;
 
 /// Section 14: Default maximum messages per epoch
 pub const DEFAULT_MAX_MESSAGES_PER_EPOCH: u64 = 33;
@@ -92,7 +113,7 @@ pub struct HandshakeMessage {
     pub kyber_ct: Vec<u8>,
     /// X25519 ephemeral public key (32 bytes)
     pub ecdh_pub: Vec<u8>,
-    /// Dilithium signature over kyber_ct || ecdh_pub
+    /// Dilithium signature over the handshake transcript hash (Section 6.4)
     pub sig: Vec<u8>,
 }
 
@@ -112,7 +133,7 @@ pub struct RatchetMessage {
     pub pub_key: Option<Vec<u8>>,
     /// X25519 public key (32 bytes)
     pub ecdh_pub: Option<Vec<u8>>,
-    /// Dilithium signature over pub_key || ecdh_pub
+    /// Dilithium signature over session_id || epoch || pub_key || ecdh_pub
     pub sig: Option<Vec<u8>>,
     /// KEM ciphertext (for responder)
     pub ct: Option<Vec<u8>>,
@@ -153,8 +174,10 @@ pub struct KoRevealMessage {
 /// Implements Zeroize to securely clear sensitive data when dropped
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct KoEnhancementState {
-    /// Temporary key for commit/reveal encryption
+    /// Temporary key for the commit/reveal messages we send
     pub tk: [u8; 32],
+    /// Temporary key for the commit/reveal messages we receive
+    pub peer_tk: [u8; 32],
     /// Our local entropy
     pub local_entropy: [u8; 32],
     /// Our commitment
@@ -171,6 +194,7 @@ impl KoEnhancementState {
     /// Manually zeroize all fields including Options
     pub fn zeroize_all(&mut self) {
         self.tk.zeroize();
+        self.peer_tk.zeroize();
         self.local_entropy.zeroize();
         self.local_commit.zeroize();
         if let Some(ref mut c) = self.peer_commit {

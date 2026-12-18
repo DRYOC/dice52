@@ -42,39 +42,59 @@ func main() {
 	idPubA, idPrivA, _ := mode3.GenerateKey(rand.Reader)
 	idPubB, idPrivB, _ := mode3.GenerateKey(rand.Reader)
 
-	// Section 6.2: Alice performs hybrid encapsulation to Bob's public keys (Kyber + X25519)
+	// Section 4.1: Bob signs his prekeys with his identity key
 	fmt.Println()
-	fmt.Println("Alice performing hybrid encapsulation to Bob's public keys...")
-	result, err := dice52.InitiatorHybridEncapsulate(kemPubB, ecdhPubB)
+	fmt.Println("Bob signing his prekeys...")
+	prekeySig, err := dice52.SignPrekeys(idPrivB, kemPubB, ecdhPubB)
 	if err != nil {
-		fmt.Printf("Hybrid encapsulation failed: %v\n", err)
+		fmt.Printf("Prekey signing failed: %v\n", err)
 		return
 	}
 
-	// Bob performs hybrid decapsulation
-	fmt.Println("Bob performing hybrid decapsulation...")
-	ssBob, err := dice52.ResponderHybridDecapsulate(kemPrivB, ecdhPrivB, result.KyberCT, result.ECDHPub)
+	// Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
+	// (Kyber + X25519) and signs the handshake transcript
+	fmt.Println("Alice performing authenticated hybrid handshake...")
+	hsMsg, ssAlice, _, err := dice52.InitiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB, idPrivA, idPubA)
 	if err != nil {
-		fmt.Printf("Hybrid decapsulation failed: %v\n", err)
+		fmt.Printf("Initiator handshake failed: %v\n", err)
+		return
+	}
+
+	// Section 6.3: Bob verifies Alice's signature and decapsulates
+	fmt.Println("Bob verifying and completing the handshake...")
+	ssBob, err := dice52.ResponderHandshake(hsMsg, kemPrivB, kemPubB, ecdhPrivB, ecdhPubB, idPubA, idPubB)
+	if err != nil {
+		fmt.Printf("Responder handshake failed: %v\n", err)
 		return
 	}
 
 	// Verify shared secrets match
-	ssAlice := result.SSHybrid
 	if string(ssAlice) == string(ssBob) {
-		fmt.Println("✓ Hybrid shared secrets match!")
+		fmt.Println("✓ Handshake secrets match!")
 	} else {
-		fmt.Println("✗ Shared secrets don't match!")
+		fmt.Println("✗ Handshake secrets don't match!")
 		return
 	}
 
-	// Section 8: Derive RK and Ko
+	// Section 7: Derive RK and Ko. The pre-shared key seeds Ko, so the
+	// session stays secret even if the hybrid KEM is broken. In a real
+	// deployment it is exchanged out of band at pairing, or exported from
+	// an earlier session with ExportResumptionPSK.
 	fmt.Println()
-	fmt.Println("Deriving initial keys...")
-	rkAlice, koAlice := dice52.DeriveInitialKeys(ssAlice)
-	rkBob, koBob := dice52.DeriveInitialKeys(ssBob)
+	fmt.Println("Deriving initial keys (Ko seeded by a pre-shared key)...")
+	psk := dice52.RandBytes(dice52.PSKLen)
+	rkAlice, koAlice, err := dice52.DeriveInitialKeys(ssAlice, psk)
+	if err != nil {
+		fmt.Printf("Key derivation failed: %v\n", err)
+		return
+	}
+	rkBob, koBob, err := dice52.DeriveInitialKeys(ssBob, psk)
+	if err != nil {
+		fmt.Printf("Key derivation failed: %v\n", err)
+		return
+	}
 
-	// Section 9: Initialize chain keys
+	// Section 8: Initialize chain keys
 	cksAlice, ckrAlice := dice52.InitChainKeys(rkAlice, koAlice)
 	cksBob, ckrBob := dice52.InitChainKeys(rkBob, koBob)
 
@@ -111,6 +131,43 @@ func main() {
 		PeerID:      idPubA,
 		Epoch:       0,
 	}
+
+	// Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
+	// its own direction key, so neither party can choose Ko alone.
+	fmt.Println()
+	fmt.Println("--- Ko Enhancement ---")
+	alice.SetInitiator(true)
+	bob.SetInitiator(false)
+
+	aliceCommit, err := alice.KoStartEnhancement()
+	if err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	bobCommit, err := bob.KoStartEnhancement()
+	if err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	aliceReveal, err := alice.KoProcessCommit(bobCommit)
+	if err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	bobReveal, err := bob.KoProcessCommit(aliceCommit)
+	if err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	if err := alice.KoFinalize(bobReveal); err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	if err := bob.KoFinalize(aliceReveal); err != nil {
+		fmt.Printf("Ko enhancement failed: %v\n", err)
+		return
+	}
+	fmt.Println("✓ Ko enhanced with entropy from both parties")
 
 	// Exchange messages
 	fmt.Println()

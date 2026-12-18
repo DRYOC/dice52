@@ -21,10 +21,10 @@ fn bench_kdf_operations(c: &mut Criterion) {
     let ss = vec![0u8; 32];
 
     c.bench_function("derive_initial_keys", |b| {
-        b.iter(|| derive_initial_keys(black_box(&ss)))
+        b.iter(|| derive_initial_keys(black_box(&ss), None))
     });
 
-    let (rk, ko) = derive_initial_keys(&ss);
+    let (rk, ko) = derive_initial_keys(&ss, None).unwrap();
     c.bench_function("init_chain_keys", |b| {
         b.iter(|| init_chain_keys(black_box(&rk), black_box(&ko)))
     });

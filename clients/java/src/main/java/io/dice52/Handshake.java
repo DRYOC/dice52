@@ -108,20 +108,70 @@ public class Handshake {
     }
 
     /**
-     * Initiator handshake: hybrid encapsulation to peer's public keys and sign
-     * (Section 6.2).
-     * 
-     * @return HandshakeResult containing message, hybrid shared secret, and ECDH
+     * Sign the responder's Kyber and X25519 public keys with its identity key
+     * (Section 4.1). The initiator verifies this signature before it
+     * encapsulates, so it never sends a secret to keys the responder does not
+     * own.
+     *
+     * Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
+     */
+    public static byte[] signPrekeys(
+            DilithiumPrivateKeyParameters idPriv,
+            KyberPublicKeyParameters kemPub,
+            X25519PublicKeyParameters ecdhPub) {
+        byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded());
+
+        DilithiumSigner signer = new DilithiumSigner();
+        signer.init(true, idPriv);
+        return signer.generateSignature(toSign);
+    }
+
+    /**
+     * Verify the responder's signature over its prekeys (Section 4.1).
+     */
+    public static boolean verifyPrekeys(
+            DilithiumPublicKeyParameters idPub,
+            KyberPublicKeyParameters kemPub,
+            X25519PublicKeyParameters ecdhPub,
+            byte[] sig) {
+        byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded());
+
+        DilithiumSigner verifier = new DilithiumSigner();
+        verifier.init(false, idPub);
+        return verifier.verifySignature(toVerify, sig);
+    }
+
+    /**
+     * Initiator handshake: verify the responder's prekeys, hybrid encapsulation
+     * to them and sign the handshake transcript (Section 6.2). prekeySig is the
+     * responder's signature over peerKem and peerEcdh, and peerId is the
+     * responder's identity key. idPriv and idPub are the initiator's identity
+     * key pair.
+     *
+     * @return HandshakeResult containing message, handshake secret SS0, and ECDH
      *         private key
      */
     public static HandshakeResult initiatorHandshake(
             KyberPublicKeyParameters peerKem,
             X25519PublicKeyParameters peerEcdh,
-            DilithiumPrivateKeyParameters idPriv) {
+            byte[] prekeySig,
+            DilithiumPublicKeyParameters peerId,
+            DilithiumPrivateKeyParameters idPriv,
+            DilithiumPublicKeyParameters idPub)
+            throws Dice52Exception.InvalidHandshakeSignature {
+        // Verify the responder's prekey signature
+        if (!verifyPrekeys(peerId, peerKem, peerEcdh, prekeySig)) {
+            throw new Dice52Exception.InvalidHandshakeSignature("Prekey signature verification failed");
+        }
+
+        byte[] peerKemBytes = peerKem.getEncoded();
+        byte[] peerEcdhBytes = peerEcdh.getEncoded();
+
         // Generate ephemeral X25519 key pair
         AsymmetricCipherKeyPair ecdhKeyPair = generateX25519Keypair();
         X25519PublicKeyParameters ecdhPub = (X25519PublicKeyParameters) ecdhKeyPair.getPublic();
         X25519PrivateKeyParameters ecdhPriv = (X25519PrivateKeyParameters) ecdhKeyPair.getPrivate();
+        byte[] ecdhPubBytes = ecdhPub.getEncoded();
 
         // Kyber encapsulation
         EncapsulationResult encapResult = initiatorEncapsulate(peerKem);
@@ -129,32 +179,50 @@ public class Handshake {
         // X25519 key agreement
         byte[] ssEcdh = x25519SharedSecret(ecdhPriv, peerEcdh);
 
-        // Derive hybrid shared secret
-        byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encapResult.sharedSecret, ssEcdh);
+        // Derive hybrid shared secret, bound to the public values of the exchange
+        byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encapResult.sharedSecret, ssEcdh,
+                Kdf.kemContext(peerKemBytes, peerEcdhBytes, encapResult.ciphertext, ecdhPubBytes));
 
-        // Sign: context || ciphertext || ecdhPub
-        byte[] ecdhPubBytes = ecdhPub.getEncoded();
-        byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT, encapResult.ciphertext, ecdhPubBytes);
+        // Sign the transcript hash, which covers both identities, the
+        // responder's prekeys and both handshake values
+        byte[] th = Kdf.transcriptHash(idPub.getEncoded(), peerId.getEncoded(), peerKemBytes, peerEcdhBytes,
+                encapResult.ciphertext, ecdhPubBytes);
+        byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th);
 
         DilithiumSigner signer = new DilithiumSigner();
         signer.init(true, idPriv);
         byte[] signature = signer.generateSignature(toSign);
 
+        // Bind the shared secret to the transcript
+        byte[] ss = Kdf.deriveHandshakeSecret(ssHybrid, th);
+
         Types.HandshakeMessage msg = new Types.HandshakeMessage(encapResult.ciphertext, ecdhPubBytes, signature);
-        return new HandshakeResult(msg, ssHybrid, ecdhPriv);
+        return new HandshakeResult(msg, ss, ecdhPriv);
     }
 
     /**
-     * Responder handshake: verify signature and hybrid decapsulation (Section 6.3).
+     * Responder handshake: verify signature and hybrid decapsulation (Section
+     * 6.3). kemPub and ecdhPub are the responder's own prekeys, peerId is the
+     * initiator's identity key and idPub is the responder's own identity key.
+     *
+     * @return handshake secret SS0
      */
     public static byte[] responderHandshake(
             Types.HandshakeMessage msg,
             KyberPrivateKeyParameters kemPriv,
+            KyberPublicKeyParameters kemPub,
             X25519PrivateKeyParameters ecdhPriv,
-            DilithiumPublicKeyParameters peerId)
+            X25519PublicKeyParameters ecdhPub,
+            DilithiumPublicKeyParameters peerId,
+            DilithiumPublicKeyParameters idPub)
             throws Dice52Exception.InvalidHandshakeSignature {
-        // Verify signature over context || ciphertext || ecdhPub
-        byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT, msg.kyberCt, msg.ecdhPub);
+        byte[] kemPubBytes = kemPub.getEncoded();
+        byte[] ecdhPubBytes = ecdhPub.getEncoded();
+
+        // Verify signature over the transcript hash
+        byte[] th = Kdf.transcriptHash(peerId.getEncoded(), idPub.getEncoded(), kemPubBytes, ecdhPubBytes,
+                msg.kyberCt, msg.ecdhPub);
+        byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th);
 
         DilithiumSigner verifier = new DilithiumSigner();
         verifier.init(false, peerId);
@@ -170,12 +238,17 @@ public class Handshake {
         X25519PublicKeyParameters peerEcdhPub = new X25519PublicKeyParameters(msg.ecdhPub, 0);
         byte[] ssEcdh = x25519SharedSecret(ecdhPriv, peerEcdhPub);
 
-        // Derive hybrid shared secret
-        return Kdf.deriveHybridSharedSecret(ssPq, ssEcdh);
+        // Derive hybrid shared secret, then bind it to the transcript
+        byte[] ssHybrid = Kdf.deriveHybridSharedSecret(ssPq, ssEcdh,
+                Kdf.kemContext(kemPubBytes, ecdhPubBytes, msg.kyberCt, msg.ecdhPub));
+
+        return Kdf.deriveHandshakeSecret(ssHybrid, th);
     }
 
     /**
      * Initiator hybrid encapsulate: Alice encapsulates to Bob's public keys.
+     * This is the unauthenticated hybrid KEM on its own: it binds neither
+     * identity. Use initiatorHandshake to establish a session.
      */
     public static HybridEncapsulationResult initiatorHybridEncapsulate(
             KyberPublicKeyParameters peerKem,
@@ -184,6 +257,7 @@ public class Handshake {
         AsymmetricCipherKeyPair ecdhKeyPair = generateX25519Keypair();
         X25519PublicKeyParameters ecdhPub = (X25519PublicKeyParameters) ecdhKeyPair.getPublic();
         X25519PrivateKeyParameters ecdhPriv = (X25519PrivateKeyParameters) ecdhKeyPair.getPrivate();
+        byte[] ecdhPubBytes = ecdhPub.getEncoded();
 
         // Kyber encapsulation
         EncapsulationResult encapResult = initiatorEncapsulate(peerKem);
@@ -192,17 +266,22 @@ public class Handshake {
         byte[] ssEcdh = x25519SharedSecret(ecdhPriv, peerEcdh);
 
         // Derive hybrid shared secret
-        byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encapResult.sharedSecret, ssEcdh);
+        byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encapResult.sharedSecret, ssEcdh,
+                Kdf.kemContext(peerKem.getEncoded(), peerEcdh.getEncoded(), encapResult.ciphertext, ecdhPubBytes));
 
-        return new HybridEncapsulationResult(ssHybrid, encapResult.ciphertext, ecdhPub.getEncoded(), ecdhPriv);
+        return new HybridEncapsulationResult(ssHybrid, encapResult.ciphertext, ecdhPubBytes, ecdhPriv);
     }
 
     /**
      * Responder hybrid decapsulate: Bob decapsulates using his private keys.
+     * kemPub and ecdhPub are Bob's own public keys, which the shared secret is
+     * bound to.
      */
     public static byte[] responderHybridDecapsulate(
             KyberPrivateKeyParameters kemPriv,
+            KyberPublicKeyParameters kemPub,
             X25519PrivateKeyParameters ecdhPriv,
+            X25519PublicKeyParameters ecdhPub,
             byte[] kyberCt,
             byte[] peerEcdhPub) {
         // Decapsulate Kyber
@@ -213,7 +292,8 @@ public class Handshake {
         byte[] ssEcdh = x25519SharedSecret(ecdhPriv, peerPub);
 
         // Derive hybrid shared secret
-        return Kdf.deriveHybridSharedSecret(ssPq, ssEcdh);
+        return Kdf.deriveHybridSharedSecret(ssPq, ssEcdh,
+                Kdf.kemContext(kemPub.getEncoded(), ecdhPub.getEncoded(), kyberCt, peerEcdhPub));
     }
 
     /**

@@ -64,7 +64,7 @@ func (s *Session) Send(pt []byte) (*Message, error) {
 		return nil, errors.New("epoch exhausted: rekey required")
 	}
 
-	nextCK, mk := CKtoMK(s.CKs, s.Ko, s.Ns, 0, s.RK)
+	nextCK, mk := CKtoMK(s.CKs, s.Ko, s.Ns, 0)
 	s.CKs = nextCK
 
 	// Section 11.1: AD must include version, epoch, message number, direction
@@ -116,7 +116,7 @@ func (s *Session) Receive(m *Message) ([]byte, error) {
 	}
 
 	// Derive MK using message number from header (use dir=0 to match sender)
-	nextCK, mk := CKtoMK(s.CKr, s.Ko, h.MsgNum, 0, s.RK)
+	nextCK, mk := CKtoMK(s.CKr, s.Ko, h.MsgNum, 0)
 	s.CKr = nextCK
 
 	// Reconstruct AD with receive direction for decryption
@@ -138,11 +138,13 @@ func (s *Session) Receive(m *Message) ([]byte, error) {
 	return pt, nil
 }
 
-// applyRatchet performs a PQ ratchet step (Section 13)
+// applyRatchet performs a PQ ratchet step (Section 12.5)
 func (s *Session) applyRatchet(ss []byte, asInitiator bool) {
-	combined := append(append(s.RK, ss...), s.Ko...)
-	s.RK = hkdfExpand(combined, []byte(RKRatchetInfo))
-	s.Ko = hkdfExpand(s.RK, []byte(KoInfo))
+	// The old Ko keys both derivations, so entropy that entered through Ko
+	// (PSK, commit-reveal contributions) carries into the new RK and Ko.
+	newRK := RatchetRK(s.RK, ss, s.Ko)
+	s.Ko = DeriveKo(newRK, s.Ko)
+	s.RK = newRK
 
 	cks, ckr := InitChainKeys(s.RK, s.Ko)
 	if asInitiator {
@@ -163,11 +165,22 @@ func (s *Session) applyRatchet(ss []byte, asInitiator bool) {
 		epochsSinceLastEnhance := s.Epoch - s.lastKoEnhancedEpoch
 		if epochsSinceLastEnhance >= s.paranoidConfig.KoReenhanceInterval {
 			s.pendingKoReenhance = true
-			// Store shared secret for re-enhancement
-			s.lastSharedSecret = make([]byte, len(ss))
-			copy(s.lastSharedSecret, ss)
 		}
 	}
+}
+
+// roles returns the role byte of this party and of its peer
+func (s *Session) roles() (local, peer byte) {
+	if s.isInitiator {
+		return RoleInitiator, RoleResponder
+	}
+	return RoleResponder, RoleInitiator
+}
+
+// ratchetSignedData builds the data signed by a ratchet initiator (Section 12.2):
+// "Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KEMPub || ECDHPub
+func ratchetSignedData(sessionID uint32, epoch uint64, kemPub, ecdhPub []byte) []byte {
+	return concat([]byte(SigContextRatchet), be32(sessionID), be64(epoch), kemPub, ecdhPub)
 }
 
 // InitiateRatchet starts a hybrid PQ ratchet with Dilithium signature (Section 12.2)
@@ -190,12 +203,10 @@ func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
 	s.ECDHPriv = ecdhPriv
 	s.ECDHPub = ecdhPub
 
-	// Sign both public keys: SigContext || KEMPub || ECDHPub
+	// Sign both public keys, bound to this session and epoch so the
+	// signed message cannot be replayed in another session or epoch
 	pubBytes, _ := s.KEMPub.MarshalBinary()
-	toSign := append([]byte(SigContext), pubBytes...)
-	toSign = append(toSign, ecdhPub...)
-	sig := make([]byte, mode3.SignatureSize)
-	mode3.SignTo(s.IDPriv, toSign, sig)
+	sig := sign(s.IDPriv, ratchetSignedData(s.SessionID, s.Epoch, pubBytes, ecdhPub))
 
 	return &RatchetMessage{
 		PubKey:  pubBytes,
@@ -206,10 +217,8 @@ func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
 
 // RespondRatchet is used to respond to initiator's hybrid ratchet message (Section 12.3)
 func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
-	// Verify signature over SigContext || KEMPub || ECDHPub
-	toVerify := append([]byte(SigContext), msg.PubKey...)
-	toVerify = append(toVerify, msg.ECDHPub...)
-	if !mode3.Verify(s.PeerID, toVerify, msg.Sig) {
+	// Verify signature over SessionID || Epoch || KEMPub || ECDHPub
+	if !mode3.Verify(s.PeerID, ratchetSignedData(s.SessionID, s.Epoch, msg.PubKey, msg.ECDHPub), msg.Sig) {
 		return nil, errors.New("ratchet signature invalid")
 	}
 
@@ -240,8 +249,8 @@ func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
 		return nil, err
 	}
 
-	// Derive hybrid shared secret
-	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH)
+	// Derive hybrid shared secret, bound to the public values of the exchange
+	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH, KEMContext(msg.PubKey, msg.ECDHPub, ct, ecdhPub))
 
 	s.applyRatchet(ssHybrid, false) // Responder
 	return &RatchetMessage{CT: ct, ECDHPub: ecdhPub}, nil
@@ -261,8 +270,12 @@ func (s *Session) FinalizeRatchet(msg *RatchetMessage) error {
 		return err
 	}
 
-	// Derive hybrid shared secret
-	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH)
+	// Derive hybrid shared secret, bound to the public values of the exchange
+	pubBytes, err := s.KEMPub.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH, KEMContext(pubBytes, s.ECDHPub, msg.CT, msg.ECDHPub))
 
 	s.applyRatchet(ssHybrid, true) // Initiator
 	return nil
@@ -286,8 +299,10 @@ func (s *Session) SetInitiator(isInitiator bool) {
 	s.isInitiator = isInitiator
 }
 
-// KoStartEnhancement starts Ko enhancement: generate local entropy and create commit message
-func (s *Session) KoStartEnhancement(ss []byte) (*KoCommitMessage, error) {
+// KoStartEnhancement starts Ko enhancement: generate local entropy and create commit message.
+// The temporary keys come from the session's own RK and Ko, so the handshake
+// secret does not have to be kept after the initial keys are derived.
+func (s *Session) KoStartEnhancement() (*KoCommitMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -295,16 +310,23 @@ func (s *Session) KoStartEnhancement(ss []byte) (*KoCommitMessage, error) {
 		return nil, errors.New("ko already enhanced")
 	}
 
+	// A second start would encrypt a new commit under the same key and nonce
+	if s.koEnhancement != nil {
+		return nil, errors.New("ko enhancement already in progress")
+	}
+
 	// Generate local entropy
 	localEntropy := RandBytes(32)
 
-	// Derive temporary key
-	tk := DeriveKoCommitKey(ss)
+	// Derive one temporary key per direction
+	localRole, peerRole := s.roles()
+	tk := DeriveKoCommitKey(s.RK, s.Ko, localRole, s.Epoch)
+	peerTK := DeriveKoCommitKey(s.RK, s.Ko, peerRole, s.Epoch)
 
 	// Create commitment
-	localCommit := CommitEntropy(s.SessionID, localEntropy)
+	localCommit := CommitEntropy(s.SessionID, localRole, s.Epoch, localEntropy)
 
-	// Encrypt commitment with TK (nonce = 0 for commit)
+	// Encrypt commitment with our TK (nonce = 0 for commit)
 	aead, err := chacha20poly1305.New(tk)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cipher: %w", err)
@@ -316,6 +338,7 @@ func (s *Session) KoStartEnhancement(ss []byte) (*KoCommitMessage, error) {
 	// Store state
 	s.koEnhancement = &KoEnhancementState{
 		TK:           tk,
+		PeerTK:       peerTK,
 		LocalEntropy: localEntropy,
 		LocalCommit:  localCommit,
 	}
@@ -332,14 +355,15 @@ func (s *Session) KoProcessCommit(peerCommitMsg *KoCommitMessage) (*KoRevealMess
 		return nil, errors.New("enhancement not started")
 	}
 
-	// Decrypt peer's commit
-	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	// Decrypt peer's commit with the peer's TK. A commit reflected back to
+	// its sender fails here, because it was encrypted under our own TK.
+	peerAEAD, err := chacha20poly1305.New(s.koEnhancement.PeerTK)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cipher: %w", err)
 	}
 
 	nonce := make([]byte, 12) // All zeros for commit
-	peerCommit, err := aead.Open(nil, nonce, peerCommitMsg.CommitCT, []byte("ko-commit"))
+	peerCommit, err := peerAEAD.Open(nil, nonce, peerCommitMsg.CommitCT, []byte("ko-commit"))
 	if err != nil {
 		return nil, fmt.Errorf("commit decryption failed: %w", err)
 	}
@@ -350,7 +374,11 @@ func (s *Session) KoProcessCommit(peerCommitMsg *KoCommitMessage) (*KoRevealMess
 
 	s.koEnhancement.PeerCommit = peerCommit
 
-	// Create reveal (encrypt our entropy with nonce = 1)
+	// Create reveal (encrypt our entropy with our TK, nonce = 1)
+	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cipher: %w", err)
+	}
 	revealNonce := make([]byte, 12)
 	revealNonce[11] = 1
 	revealCT := aead.Seal(nil, revealNonce, s.koEnhancement.LocalEntropy, []byte("ko-reveal"))
@@ -371,8 +399,8 @@ func (s *Session) KoFinalize(peerRevealMsg *KoRevealMessage) error {
 		return errors.New("peer commit not received")
 	}
 
-	// Decrypt peer's reveal
-	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	// Decrypt peer's reveal with the peer's TK
+	aead, err := chacha20poly1305.New(s.koEnhancement.PeerTK)
 	if err != nil {
 		return fmt.Errorf("failed to create cipher: %w", err)
 	}
@@ -388,8 +416,9 @@ func (s *Session) KoFinalize(peerRevealMsg *KoRevealMessage) error {
 		return errors.New("invalid reveal length")
 	}
 
-	// Verify commit
-	if !VerifyCommit(s.SessionID, peerEntropy, s.koEnhancement.PeerCommit) {
+	// Verify commit against the peer's role
+	_, peerRole := s.roles()
+	if !VerifyCommit(s.SessionID, peerRole, s.Epoch, peerEntropy, s.koEnhancement.PeerCommit) {
 		return errors.New("ko commit verification failed: reveal does not match commitment")
 	}
 
@@ -440,20 +469,24 @@ func (s *Session) KoStartReenhancement() (*KoCommitMessage, error) {
 		return nil, errors.New("ko re-enhancement not needed")
 	}
 
-	if s.lastSharedSecret == nil {
-		return nil, errors.New("no shared secret available for re-enhancement")
+	// A second start would encrypt a new commit under the same key and nonce
+	if s.koEnhancement != nil {
+		return nil, errors.New("ko enhancement already in progress")
 	}
 
 	// Generate local entropy
 	localEntropy := RandBytes(32)
 
-	// Derive temporary key from the ratchet shared secret
-	tk := DeriveKoCommitKey(s.lastSharedSecret)
+	// Derive one temporary key per direction from the current RK and Ko,
+	// which chain every earlier secret of the session
+	localRole, peerRole := s.roles()
+	tk := DeriveKoCommitKey(s.RK, s.Ko, localRole, s.Epoch)
+	peerTK := DeriveKoCommitKey(s.RK, s.Ko, peerRole, s.Epoch)
 
 	// Create commitment
-	localCommit := CommitEntropy(s.SessionID, localEntropy)
+	localCommit := CommitEntropy(s.SessionID, localRole, s.Epoch, localEntropy)
 
-	// Encrypt commitment with TK (nonce = 0 for commit)
+	// Encrypt commitment with our TK (nonce = 0 for commit)
 	aead, err := chacha20poly1305.New(tk)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cipher: %w", err)
@@ -465,6 +498,7 @@ func (s *Session) KoStartReenhancement() (*KoCommitMessage, error) {
 	// Store state
 	s.koEnhancement = &KoEnhancementState{
 		TK:           tk,
+		PeerTK:       peerTK,
 		LocalEntropy: localEntropy,
 		LocalCommit:  localCommit,
 	}
@@ -481,14 +515,14 @@ func (s *Session) KoProcessReenhanceCommit(peerCommitMsg *KoCommitMessage) (*KoR
 		return nil, errors.New("re-enhancement not started")
 	}
 
-	// Decrypt peer's commit
-	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	// Decrypt peer's commit with the peer's TK
+	peerAEAD, err := chacha20poly1305.New(s.koEnhancement.PeerTK)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cipher: %w", err)
 	}
 
 	nonce := make([]byte, 12) // All zeros for commit
-	peerCommit, err := aead.Open(nil, nonce, peerCommitMsg.CommitCT, []byte("ko-reenhance-commit"))
+	peerCommit, err := peerAEAD.Open(nil, nonce, peerCommitMsg.CommitCT, []byte("ko-reenhance-commit"))
 	if err != nil {
 		return nil, fmt.Errorf("commit decryption failed: %w", err)
 	}
@@ -499,7 +533,11 @@ func (s *Session) KoProcessReenhanceCommit(peerCommitMsg *KoCommitMessage) (*KoR
 
 	s.koEnhancement.PeerCommit = peerCommit
 
-	// Create reveal (encrypt our entropy with nonce = 1)
+	// Create reveal (encrypt our entropy with our TK, nonce = 1)
+	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cipher: %w", err)
+	}
 	revealNonce := make([]byte, 12)
 	revealNonce[11] = 1
 	revealCT := aead.Seal(nil, revealNonce, s.koEnhancement.LocalEntropy, []byte("ko-reenhance-reveal"))
@@ -520,8 +558,8 @@ func (s *Session) KoFinalizeReenhancement(peerRevealMsg *KoRevealMessage) error 
 		return errors.New("peer commit not received")
 	}
 
-	// Decrypt peer's reveal
-	aead, err := chacha20poly1305.New(s.koEnhancement.TK)
+	// Decrypt peer's reveal with the peer's TK
+	aead, err := chacha20poly1305.New(s.koEnhancement.PeerTK)
 	if err != nil {
 		return fmt.Errorf("failed to create cipher: %w", err)
 	}
@@ -537,8 +575,9 @@ func (s *Session) KoFinalizeReenhancement(peerRevealMsg *KoRevealMessage) error 
 		return errors.New("invalid reveal length")
 	}
 
-	// Verify commit
-	if !VerifyCommit(s.SessionID, peerEntropy, s.koEnhancement.PeerCommit) {
+	// Verify commit against the peer's role
+	_, peerRole := s.roles()
+	if !VerifyCommit(s.SessionID, peerRole, s.Epoch, peerEntropy, s.koEnhancement.PeerCommit) {
 		return errors.New("ko re-enhancement commit verification failed")
 	}
 
@@ -560,8 +599,19 @@ func (s *Session) KoFinalizeReenhancement(peerRevealMsg *KoRevealMessage) error 
 	s.koEnhancement = nil
 	s.lastKoEnhancedEpoch = s.Epoch
 	s.pendingKoReenhance = false
-	ZeroBytes(s.lastSharedSecret)
-	s.lastSharedSecret = nil
 
 	return nil
+}
+
+// ============================================================================
+// Resumption PSK (Section 7.3)
+// ============================================================================
+
+// ExportResumptionPSK returns a secret for use as the PSK of a later session
+// with the same peer. Both parties must call it at the same point of the
+// session (same epoch, same Ko enhancement state) to obtain the same value.
+func (s *Session) ExportResumptionPSK() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return DeriveResumptionPSK(s.RK, s.Ko)
 }

@@ -2,7 +2,8 @@
 
 use dice52::{
     derive_initial_keys, generate_kem_keypair, generate_signing_keypair, generate_x25519_keypair,
-    init_chain_keys, initiator_hybrid_encapsulate, responder_hybrid_decapsulate, Session,
+    init_chain_keys, initiator_handshake, rand_bytes, responder_handshake, sign_prekeys, Session,
+    PSK_LEN,
 };
 
 fn main() {
@@ -23,32 +24,51 @@ fn main() {
     let (id_pub_a, id_priv_a) = generate_signing_keypair();
     let (id_pub_b, id_priv_b) = generate_signing_keypair();
 
-    // Alice performs hybrid encapsulation to Bob's public keys (Kyber + X25519)
-    println!("\nAlice performing hybrid encapsulation to Bob's public keys...");
-    let result =
-        initiator_hybrid_encapsulate(&kem_pub_b, &ecdh_pub_b).expect("Hybrid encapsulation failed");
+    // Section 4.1: Bob signs his prekeys with his identity key
+    println!("\nBob signing his prekeys...");
+    let prekey_sig = sign_prekeys(&id_priv_b, &kem_pub_b, &ecdh_pub_b);
 
-    // Bob performs hybrid decapsulation
-    println!("Bob performing hybrid decapsulation...");
-    let ss_bob = responder_hybrid_decapsulate(
-        &kem_priv_b,
-        &ecdh_priv_b,
-        &result.kyber_ct,
-        &result.ecdh_pub,
+    // Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
+    // (Kyber + X25519) and signs the handshake transcript
+    println!("Alice performing authenticated hybrid handshake...");
+    let (hs_msg, ss_alice, _ecdh_priv) = initiator_handshake(
+        &kem_pub_b,
+        &ecdh_pub_b,
+        &prekey_sig,
+        &id_pub_b,
+        &id_priv_a,
+        &id_pub_a,
     )
-    .expect("Hybrid decapsulation failed");
+    .expect("Initiator handshake failed");
+
+    // Section 6.3: Bob verifies Alice's signature and decapsulates
+    println!("Bob verifying and completing the handshake...");
+    let ss_bob = responder_handshake(
+        &hs_msg,
+        &kem_priv_b,
+        &kem_pub_b,
+        &ecdh_priv_b,
+        &ecdh_pub_b,
+        &id_pub_a,
+        &id_pub_b,
+    )
+    .expect("Responder handshake failed");
 
     // Verify shared secrets match
-    let ss_alice = result.ss_hybrid.clone();
-    assert_eq!(ss_alice, ss_bob, "Hybrid shared secrets should match!");
-    println!("✓ Hybrid shared secrets match!");
+    assert_eq!(ss_alice, ss_bob, "Handshake secrets should match!");
+    println!("✓ Handshake secrets match!");
 
-    // Derive initial keys
-    println!("\nDeriving initial keys...");
-    let (rk_alice, ko_alice) = derive_initial_keys(&ss_alice);
-    let (rk_bob, ko_bob) = derive_initial_keys(&ss_bob);
+    // Section 7: Derive RK and Ko. The pre-shared key seeds Ko, so the
+    // session stays secret even if the hybrid KEM is broken. In a real
+    // deployment it is exchanged out of band at pairing, or exported from
+    // an earlier session with export_resumption_psk.
+    println!("\nDeriving initial keys (Ko seeded by a pre-shared key)...");
+    let psk = rand_bytes(PSK_LEN);
+    let (rk_alice, ko_alice) =
+        derive_initial_keys(&ss_alice, Some(&psk)).expect("Key derivation failed");
+    let (rk_bob, ko_bob) = derive_initial_keys(&ss_bob, Some(&psk)).expect("Key derivation failed");
 
-    // Initialize chain keys
+    // Section 8: Initialize chain keys
     let (cks_alice, ckr_alice) = init_chain_keys(&rk_alice, &ko_alice);
     let (cks_bob, ckr_bob) = init_chain_keys(&rk_bob, &ko_bob);
 
@@ -87,6 +107,24 @@ fn main() {
         id_pub_a,
         false, // Bob is responder
     );
+
+    // Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
+    // its own direction key, so neither party can choose Ko alone.
+    println!("\n--- Ko Enhancement ---");
+    let alice_commit = alice.ko_start_enhancement().expect("Ko enhancement failed");
+    let bob_commit = bob.ko_start_enhancement().expect("Ko enhancement failed");
+    let alice_reveal = alice
+        .ko_process_commit(&bob_commit)
+        .expect("Ko enhancement failed");
+    let bob_reveal = bob
+        .ko_process_commit(&alice_commit)
+        .expect("Ko enhancement failed");
+    alice
+        .ko_finalize(&bob_reveal)
+        .expect("Ko enhancement failed");
+    bob.ko_finalize(&alice_reveal)
+        .expect("Ko enhancement failed");
+    println!("✓ Ko enhanced with entropy from both parties");
 
     // Exchange messages
     println!("\n--- Message Exchange ---");
