@@ -60,9 +60,9 @@ def kem_context(
     KC = SHA-256("Dice52-KEM-Context" || KEMPub_r || ECDHPub_r || CT_pq || ECDHPub_e)
 
     Args:
-        kem_pub_recipient: Recipient's Kyber public key
+        kem_pub_recipient: Recipient's ML-KEM public key
         ecdh_pub_recipient: Recipient's X25519 public key
-        kyber_ct: Kyber ciphertext
+        kyber_ct: ML-KEM ciphertext
         ecdh_pub_sender: Sender's ephemeral X25519 public key
 
     Returns:
@@ -79,13 +79,13 @@ def kem_context(
 
 def derive_hybrid_shared_secret(ss_pq: bytes, ss_ecdh: bytes, kem_context: bytes) -> bytes:
     """
-    Combine Kyber and X25519 shared secrets and bind them to the public
+    Combine ML-KEM and X25519 shared secrets and bind them to the public
     values of the exchange (Section 3.1).
 
     SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)
 
     Args:
-        ss_pq: Post-quantum (Kyber) shared secret
+        ss_pq: Post-quantum (ML-KEM) shared secret
         ss_ecdh: Classical (X25519) shared secret
         kem_context: KEM context of the encapsulation
 
@@ -112,9 +112,9 @@ def transcript_hash(
     Args:
         id_pub_initiator: Initiator's identity public key
         id_pub_responder: Responder's identity public key
-        kem_pub_responder: Responder's Kyber prekey
+        kem_pub_responder: Responder's ML-KEM prekey
         ecdh_pub_responder: Responder's X25519 prekey
-        kyber_ct: Kyber ciphertext
+        kyber_ct: ML-KEM ciphertext
         ecdh_pub_initiator: Initiator's ephemeral X25519 public key
 
     Returns:

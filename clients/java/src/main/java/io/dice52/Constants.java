@@ -70,8 +70,7 @@ public final class Constants {
     public static final byte ROLE_RESPONDER = 0x02;
 
     // Sizes of the hybrid identity key and signature (Section 3.2): the
-    // Dilithium3 part followed by the Ed25519 part. Bouncy Castle 1.78.1 makes
-    // Dilithium3 signatures of 3309 bytes, not the 3293 of the round 3 scheme.
+    // ML-DSA-65 part (FIPS 204) followed by the Ed25519 part.
     public static final int IDENTITY_PUBLIC_KEY_SIZE = 1952 + 32;
     public static final int SIGNATURE_SIZE = 3309 + 64;
 }

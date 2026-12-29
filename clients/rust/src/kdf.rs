@@ -38,9 +38,9 @@ fn hkdf_expand_with_salt<const N: usize>(secret: &[u8], salt: &[u8], info: &[u8]
 /// KC = SHA-256("Dice52-KEM-Context" || KEMPub_r || ECDHPub_r || CT_pq || ECDHPub_e)
 ///
 /// # Arguments
-/// * `kem_pub_recipient` - Recipient's Kyber public key
+/// * `kem_pub_recipient` - Recipient's ML-KEM public key
 /// * `ecdh_pub_recipient` - Recipient's X25519 public key
-/// * `kyber_ct` - Kyber ciphertext
+/// * `kyber_ct` - ML-KEM ciphertext
 /// * `ecdh_pub_sender` - Sender's ephemeral X25519 public key
 ///
 /// # Returns
@@ -60,13 +60,13 @@ pub fn kem_context(
     hasher.finalize().into()
 }
 
-/// Derives hybrid shared secret from Kyber and X25519 shared secrets, bound
+/// Derives hybrid shared secret from ML-KEM and X25519 shared secrets, bound
 /// to the public values of the exchange (Section 3.1)
 ///
 /// SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)
 ///
 /// # Arguments
-/// * `ss_pq` - Post-quantum (Kyber) shared secret
+/// * `ss_pq` - Post-quantum (ML-KEM) shared secret
 /// * `ss_ecdh` - Classical (X25519) shared secret
 /// * `kem_context` - Hash of the public values of the exchange
 ///
@@ -91,9 +91,9 @@ pub fn derive_hybrid_shared_secret(
 /// # Arguments
 /// * `id_pub_initiator` - Initiator's identity public key (IK)
 /// * `id_pub_responder` - Responder's identity public key (IK)
-/// * `kem_pub_responder` - Responder's Kyber public key
+/// * `kem_pub_responder` - Responder's ML-KEM public key
 /// * `ecdh_pub_responder` - Responder's X25519 public key
-/// * `kyber_ct` - Kyber ciphertext
+/// * `kyber_ct` - ML-KEM ciphertext
 /// * `ecdh_pub_initiator` - Initiator's ephemeral X25519 public key
 ///
 /// # Returns

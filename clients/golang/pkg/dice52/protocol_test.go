@@ -52,7 +52,7 @@ func TestHandshakeRejectsBadPrekeySignature(t *testing.T) {
 		t.Error("expected error for a substituted X25519 prekey")
 	}
 	if _, _, _, err := InitiatorHandshake(eve.kemPub, bob.ecdhPub, bobSig, bob.idPub, alice.idPriv, alice.idPub); err == nil {
-		t.Error("expected error for a substituted Kyber prekey")
+		t.Error("expected error for a substituted ML-KEM prekey")
 	}
 }
 
@@ -223,9 +223,18 @@ func TestHybridSignatureNeedsBothHalves(t *testing.T) {
 		t.Error("signature verified over other data")
 	}
 
+	// An identity key survives its encoding, at the right length only
+	parsed, err := ParseIdentityPublicKey(victim.idPub.Bytes())
+	if err != nil || !verify(parsed, data, sig) {
+		t.Errorf("a parsed identity key must verify the same signature: %v", err)
+	}
+	if _, err := ParseIdentityPublicKey(victim.idPub.Bytes()[1:]); err == nil {
+		t.Error("a truncated identity key was parsed")
+	}
+
 	for name, half := range map[string]*IdentityPrivateKey{
-		"Ed25519":   {MLDSA: forger.idPriv.MLDSA, Ed25519: victim.idPriv.Ed25519},
-		"Dilithium": {MLDSA: victim.idPriv.MLDSA, Ed25519: forger.idPriv.Ed25519},
+		"Ed25519": {MLDSA: forger.idPriv.MLDSA, Ed25519: victim.idPriv.Ed25519},
+		"ML-DSA":  {MLDSA: victim.idPriv.MLDSA, Ed25519: forger.idPriv.Ed25519},
 	} {
 		if verify(victim.idPub, data, sign(half, data)) {
 			t.Errorf("the victim's %s key alone was enough to sign as the victim", name)

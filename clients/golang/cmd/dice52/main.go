@@ -5,22 +5,22 @@ import (
 
 	"github.com/dryoc/dice52/clients/golang/pkg/dice52"
 
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
 )
 
 func main() {
 	fmt.Println("=== Dice52 PQ Ratchet Demo (Go) ===")
 	fmt.Println()
 
-	// Generate Kyber KEM key pairs
-	fmt.Println("Generating Kyber768 key pairs...")
-	pubA, privA, _ := kyber768.Scheme().GenerateKeyPair()
-	pubB, privB, _ := kyber768.Scheme().GenerateKeyPair()
+	// Generate ML-KEM KEM key pairs
+	fmt.Println("Generating ML-KEM-768 key pairs...")
+	pubA, privA, _ := mlkem768.Scheme().GenerateKeyPair()
+	pubB, privB, _ := mlkem768.Scheme().GenerateKeyPair()
 
-	kemPubA := pubA.(*kyber768.PublicKey)
-	kemPrivA := privA.(*kyber768.PrivateKey)
-	kemPubB := pubB.(*kyber768.PublicKey)
-	kemPrivB := privB.(*kyber768.PrivateKey)
+	kemPubA := pubA.(*mlkem768.PublicKey)
+	kemPrivA := privA.(*mlkem768.PrivateKey)
+	kemPubB := pubB.(*mlkem768.PublicKey)
+	kemPrivB := privB.(*mlkem768.PrivateKey)
 
 	// Generate X25519 key pairs for hybrid KEM
 	fmt.Println("Generating X25519 key pairs...")
@@ -36,7 +36,7 @@ func main() {
 	}
 
 	// Generate hybrid identity keys: a signature needs both halves to verify
-	fmt.Println("Generating hybrid identity keys (Dilithium3 + Ed25519)...")
+	fmt.Println("Generating hybrid identity keys (ML-DSA-65 + Ed25519)...")
 	idPubA, idPrivA, err := dice52.GenerateIdentity()
 	if err != nil {
 		fmt.Printf("Identity key generation failed: %v\n", err)
@@ -58,7 +58,7 @@ func main() {
 	}
 
 	// Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
-	// (Kyber + X25519) and signs the handshake transcript
+	// (ML-KEM + X25519) and signs the handshake transcript
 	fmt.Println("Alice performing authenticated hybrid handshake...")
 	hsMsg, ssAlice, _, err := dice52.InitiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB, idPrivA, idPubA)
 	if err != nil {
@@ -214,7 +214,7 @@ func main() {
 		fmt.Printf("Ratchet initiation failed: %v\n", err)
 		return
 	}
-	fmt.Printf("  Kyber public key size: %d bytes\n", len(ratchetMsg.PubKey))
+	fmt.Printf("  ML-KEM public key size: %d bytes\n", len(ratchetMsg.PubKey))
 	fmt.Printf("  X25519 public key size: %d bytes\n", len(ratchetMsg.ECDHPub))
 	fmt.Printf("  Signature size: %d bytes\n", len(ratchetMsg.Sig))
 
@@ -224,7 +224,7 @@ func main() {
 		fmt.Printf("Ratchet response failed: %v\n", err)
 		return
 	}
-	fmt.Printf("  Kyber ciphertext size: %d bytes\n", len(response.CT))
+	fmt.Printf("  ML-KEM ciphertext size: %d bytes\n", len(response.CT))
 	fmt.Printf("  Key confirmation tag size: %d bytes\n", len(response.Confirm))
 
 	fmt.Println("Alice finalizing hybrid ratchet...")

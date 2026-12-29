@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
 )
 
 // testParty holds one party's long-term identity key and prekeys
 type testParty struct {
-	kemPub   *kyber768.PublicKey
-	kemPriv  *kyber768.PrivateKey
+	kemPub   *mlkem768.PublicKey
+	kemPriv  *mlkem768.PrivateKey
 	ecdhPub  []byte
 	ecdhPriv []byte
 	idPub    *IdentityPublicKey
@@ -20,7 +20,7 @@ type testParty struct {
 func newTestParty(t *testing.T) *testParty {
 	t.Helper()
 
-	kemPub, kemPriv, err := kyber768.Scheme().GenerateKeyPair()
+	kemPub, kemPriv, err := mlkem768.Scheme().GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("failed to generate KEM keypair: %v", err)
 	}
@@ -34,8 +34,8 @@ func newTestParty(t *testing.T) *testParty {
 	}
 
 	return &testParty{
-		kemPub:   kemPub.(*kyber768.PublicKey),
-		kemPriv:  kemPriv.(*kyber768.PrivateKey),
+		kemPub:   kemPub.(*mlkem768.PublicKey),
+		kemPriv:  kemPriv.(*mlkem768.PrivateKey),
 		ecdhPub:  ecdhPub,
 		ecdhPriv: ecdhPriv,
 		idPub:    idPub,

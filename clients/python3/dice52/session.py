@@ -5,7 +5,7 @@ import hmac
 import threading
 from typing import Optional, Tuple
 
-from kyber_py.kyber import Kyber768
+from kyber_py.ml_kem import ML_KEM_768
 from Crypto.Cipher import ChaCha20_Poly1305
 
 from .types import (
@@ -322,7 +322,7 @@ class Session:
     def initiate_ratchet(self) -> RatchetMessage:
         """Initiate a hybrid PQ ratchet, signed with the identity key (Section 12.2)."""
         with self._lock:
-            # Generate new Kyber key pair
+            # Generate new ML-KEM key pair
             self._kem_pub, self._kem_priv = generate_kem_keypair()
             
             # Generate new X25519 key pair
@@ -357,8 +357,8 @@ class Session:
             # Generate ephemeral X25519 key pair for response
             ecdh_pub, ecdh_priv = generate_x25519_keypair()
             
-            # Kyber encapsulation
-            ss_pq, ciphertext = Kyber768.encaps(msg.pub_key)
+            # ML-KEM encapsulation
+            ss_pq, ciphertext = ML_KEM_768.encaps(msg.pub_key)
             
             # X25519 key agreement
             ss_ecdh = x25519_shared_secret(ecdh_priv, msg.ecdh_pub)
@@ -392,8 +392,8 @@ class Session:
             if msg.ct is None or msg.ecdh_pub is None:
                 raise KemError("Missing ciphertext or ECDH key in ratchet message")
             
-            # Decapsulate Kyber ciphertext
-            ss_pq = Kyber768.decaps(self._kem_priv, msg.ct)
+            # Decapsulate ML-KEM ciphertext
+            ss_pq = ML_KEM_768.decaps(self._kem_priv, msg.ct)
             
             # X25519 key agreement with responder's ephemeral public key
             ss_ecdh = x25519_shared_secret(self._ecdh_priv, msg.ecdh_pub)

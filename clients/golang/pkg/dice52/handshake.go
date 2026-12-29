@@ -6,8 +6,8 @@ import (
 	"errors"
 
 	"github.com/cloudflare/circl/dh/x25519"
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 // GenerateX25519Keypair generates a new X25519 key pair
@@ -41,10 +41,10 @@ func X25519SharedSecret(ourPriv, peerPub []byte) ([]byte, error) {
 	return ss[:], nil
 }
 
-// GenerateIdentity generates a hybrid identity key pair: one Dilithium key
+// GenerateIdentity generates a hybrid identity key pair: one ML-DSA-65 key
 // and one Ed25519 key (Section 4)
 func GenerateIdentity() (*IdentityPublicKey, *IdentityPrivateKey, error) {
-	mldsaPub, mldsaPriv, err := mode3.GenerateKey(rand.Reader)
+	mldsaPub, mldsaPriv, err := mldsa65.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -59,26 +59,28 @@ func GenerateIdentity() (*IdentityPublicKey, *IdentityPrivateKey, error) {
 // sign signs data with both keys of a hybrid identity (Section 3.2):
 // Sig = Sig_mldsa || Sig_ed25519
 func sign(idPriv *IdentityPrivateKey, data []byte) []byte {
-	sig := make([]byte, mode3.SignatureSize, SignatureSize)
-	mode3.SignTo(idPriv.MLDSA, data, sig)
+	sig := make([]byte, mldsa65.SignatureSize, SignatureSize)
+	// Pure ML-DSA with an empty context string and hedged signing
+	// (FIPS 204); the only error is a context that is too long
+	_ = mldsa65.SignTo(idPriv.MLDSA, data, nil, true, sig)
 	return append(sig, ed25519.Sign(idPriv.Ed25519, data)...)
 }
 
 // verify accepts a hybrid signature only if both of its halves verify, so a
-// forger has to break Dilithium and Ed25519 (Section 3.2)
+// forger has to break ML-DSA and Ed25519 (Section 3.2)
 func verify(idPub *IdentityPublicKey, data, sig []byte) bool {
 	if len(sig) != SignatureSize || len(idPub.Ed25519) != ed25519.PublicKeySize {
 		return false
 	}
-	return mode3.Verify(idPub.MLDSA, data, sig[:mode3.SignatureSize]) &&
-		ed25519.Verify(idPub.Ed25519, data, sig[mode3.SignatureSize:])
+	return mldsa65.Verify(idPub.MLDSA, data, nil, sig[:mldsa65.SignatureSize]) &&
+		ed25519.Verify(idPub.Ed25519, data, sig[mldsa65.SignatureSize:])
 }
 
-// SignPrekeys signs the responder's Kyber and X25519 public keys with its
+// SignPrekeys signs the responder's ML-KEM and X25519 public keys with its
 // identity key (Section 4.1). The initiator verifies this signature before it
 // encapsulates, so it never sends a secret to keys the responder does not own.
 // Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
-func SignPrekeys(idPriv *IdentityPrivateKey, kemPub *kyber768.PublicKey, ecdhPub []byte) ([]byte, error) {
+func SignPrekeys(idPriv *IdentityPrivateKey, kemPub *mlkem768.PublicKey, ecdhPub []byte) ([]byte, error) {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -87,7 +89,7 @@ func SignPrekeys(idPriv *IdentityPrivateKey, kemPub *kyber768.PublicKey, ecdhPub
 }
 
 // VerifyPrekeys verifies the responder's signature over its prekeys (Section 4.1)
-func VerifyPrekeys(idPub *IdentityPublicKey, kemPub *kyber768.PublicKey, ecdhPub, sig []byte) bool {
+func VerifyPrekeys(idPub *IdentityPublicKey, kemPub *mlkem768.PublicKey, ecdhPub, sig []byte) bool {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return false
@@ -99,7 +101,7 @@ func VerifyPrekeys(idPub *IdentityPublicKey, kemPub *kyber768.PublicKey, ecdhPub
 // prekeySig is the responder's signature over peerKEM and peerECDH, and peerID is
 // the responder's identity key. idPriv and idPub are the initiator's identity key pair.
 // Returns the handshake message, the handshake secret SS₀, and our X25519 private key for session storage
-func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte, peerID *IdentityPublicKey, idPriv *IdentityPrivateKey, idPub *IdentityPublicKey) (*HandshakeMessage, []byte, []byte, error) {
+func InitiatorHandshake(peerKEM *mlkem768.PublicKey, peerECDH, prekeySig []byte, peerID *IdentityPublicKey, idPriv *IdentityPrivateKey, idPub *IdentityPublicKey) (*HandshakeMessage, []byte, []byte, error) {
 	// Step 1: Verify the responder's prekey signature
 	if !VerifyPrekeys(peerID, peerKEM, peerECDH, prekeySig) {
 		return nil, nil, nil, errors.New("prekey signature invalid")
@@ -116,8 +118,8 @@ func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte,
 		return nil, nil, nil, err
 	}
 
-	// Step 3: Kyber encapsulation
-	ct, ssPQ, err := kyber768.Scheme().Encapsulate(peerKEM)
+	// Step 3: ML-KEM encapsulation
+	ct, ssPQ, err := mlkem768.Scheme().Encapsulate(peerKEM)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -146,7 +148,7 @@ func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte,
 // kemPub and ecdhPub are the responder's own prekeys, peerID is the initiator's
 // identity key and idPub is the responder's own identity key.
 // Returns the handshake secret SS₀
-func ResponderHandshake(msg *HandshakeMessage, kemPriv *kyber768.PrivateKey, kemPub *kyber768.PublicKey, ecdhPriv, ecdhPub []byte, peerID *IdentityPublicKey, idPub *IdentityPublicKey) ([]byte, error) {
+func ResponderHandshake(msg *HandshakeMessage, kemPriv *mlkem768.PrivateKey, kemPub *mlkem768.PublicKey, ecdhPriv, ecdhPub []byte, peerID *IdentityPublicKey, idPub *IdentityPublicKey) ([]byte, error) {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -158,8 +160,8 @@ func ResponderHandshake(msg *HandshakeMessage, kemPriv *kyber768.PrivateKey, kem
 		return nil, errors.New("handshake signature invalid")
 	}
 
-	// Step 2: Decapsulate Kyber ciphertext
-	ssPQ, err := kyber768.Scheme().Decapsulate(kemPriv, msg.KyberCT)
+	// Step 2: Decapsulate ML-KEM ciphertext
+	ssPQ, err := mlkem768.Scheme().Decapsulate(kemPriv, msg.KyberCT)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +181,7 @@ func ResponderHandshake(msg *HandshakeMessage, kemPriv *kyber768.PrivateKey, kem
 // HybridEncapsulateResult holds the result of hybrid encapsulation
 type HybridEncapsulateResult struct {
 	SSHybrid []byte // Combined hybrid shared secret
-	KyberCT  []byte // Kyber ciphertext
+	KyberCT  []byte // ML-KEM ciphertext
 	ECDHPub  []byte // Our X25519 public key
 	ECDHPriv []byte // Our X25519 private key (for session storage)
 }
@@ -187,8 +189,8 @@ type HybridEncapsulateResult struct {
 // InitiatorHybridEncapsulate: Alice encapsulates to Bob's public keys using hybrid KEM.
 // This is the unauthenticated hybrid KEM on its own: it binds neither identity.
 // Use InitiatorHandshake to establish a session.
-// Returns the hybrid shared secret, Kyber CT, and X25519 public key
-func InitiatorHybridEncapsulate(peerKEM *kyber768.PublicKey, peerECDH []byte) (*HybridEncapsulateResult, error) {
+// Returns the hybrid shared secret, ML-KEM CT, and X25519 public key
+func InitiatorHybridEncapsulate(peerKEM *mlkem768.PublicKey, peerECDH []byte) (*HybridEncapsulateResult, error) {
 	peerKEMBytes, err := peerKEM.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -200,8 +202,8 @@ func InitiatorHybridEncapsulate(peerKEM *kyber768.PublicKey, peerECDH []byte) (*
 		return nil, err
 	}
 
-	// Kyber encapsulation
-	ct, ssPQ, err := kyber768.Scheme().Encapsulate(peerKEM)
+	// ML-KEM encapsulation
+	ct, ssPQ, err := mlkem768.Scheme().Encapsulate(peerKEM)
 	if err != nil {
 		return nil, err
 	}
@@ -226,14 +228,14 @@ func InitiatorHybridEncapsulate(peerKEM *kyber768.PublicKey, peerECDH []byte) (*
 // ResponderHybridDecapsulate: Bob decapsulates using his private keys (hybrid KEM).
 // kemPub and ecdhPub are Bob's own public keys, which the shared secret is bound to.
 // Returns the hybrid shared secret
-func ResponderHybridDecapsulate(kemPriv *kyber768.PrivateKey, kemPub *kyber768.PublicKey, ecdhPriv, ecdhPub []byte, kyberCT, peerECDHPub []byte) ([]byte, error) {
+func ResponderHybridDecapsulate(kemPriv *mlkem768.PrivateKey, kemPub *mlkem768.PublicKey, ecdhPriv, ecdhPub []byte, kyberCT, peerECDHPub []byte) ([]byte, error) {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
 
-	// Decapsulate Kyber ciphertext
-	ssPQ, err := kyber768.Scheme().Decapsulate(kemPriv, kyberCT)
+	// Decapsulate ML-KEM ciphertext
+	ssPQ, err := mlkem768.Scheme().Decapsulate(kemPriv, kyberCT)
 	if err != nil {
 		return nil, err
 	}
@@ -250,16 +252,16 @@ func ResponderHybridDecapsulate(kemPriv *kyber768.PrivateKey, kemPub *kyber768.P
 	return ssHybrid, nil
 }
 
-// Legacy functions for backwards compatibility (Kyber-only)
+// Legacy functions for backwards compatibility (ML-KEM-only)
 
-// InitiatorEncapsulate: Alice encapsulates to Bob's public key (Kyber-only, legacy)
+// InitiatorEncapsulate: Alice encapsulates to Bob's public key (ML-KEM-only, legacy)
 // Returns the shared secret and ciphertext to send to Bob
-func InitiatorEncapsulate(peerPub *kyber768.PublicKey) (ss, ct []byte, err error) {
-	ct, ss, err = kyber768.Scheme().Encapsulate(peerPub)
+func InitiatorEncapsulate(peerPub *mlkem768.PublicKey) (ss, ct []byte, err error) {
+	ct, ss, err = mlkem768.Scheme().Encapsulate(peerPub)
 	return ss, ct, err
 }
 
-// ResponderDecapsulate: Bob decapsulates using his private key (Kyber-only, legacy)
-func ResponderDecapsulate(ourPriv *kyber768.PrivateKey, ct []byte) ([]byte, error) {
-	return kyber768.Scheme().Decapsulate(ourPriv, ct)
+// ResponderDecapsulate: Bob decapsulates using his private key (ML-KEM-only, legacy)
+func ResponderDecapsulate(ourPriv *mlkem768.PrivateKey, ct []byte) ([]byte, error) {
+	return mlkem768.Scheme().Decapsulate(ourPriv, ct)
 }

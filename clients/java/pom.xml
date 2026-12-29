@@ -6,7 +6,7 @@
 
     <groupId>io.dice52</groupId>
     <artifactId>dice52</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
     <packaging>jar</packaging>
 
     <name>Dice52-PQ</name>
@@ -17,12 +17,11 @@
         <maven.compiler.target>17</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <!--
-             Pinned to 1.78.1 (last release containing org.bouncycastle.pqc.crypto.crystals.kyber).
-             BC 1.79+ replaced Crystals-Kyber with ML-KEM (FIPS 203), which is wire-incompatible
-             with the draft Kyber used by the Go, Rust, and Python clients. Upgrading requires a
-             coordinated protocol migration across all implementations.
+             1.80 has the final ML-KEM (FIPS 203) and ML-DSA (FIPS 204) in
+             org.bouncycastle.pqc.crypto.mlkem and org.bouncycastle.pqc.crypto.mldsa,
+             the algorithms every Dice52 client uses.
         -->
-        <bouncycastle.version>1.78.1</bouncycastle.version>
+        <bouncycastle.version>1.80</bouncycastle.version>
     </properties>
 
     <dependencies>

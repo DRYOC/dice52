@@ -5,8 +5,8 @@ A Python 3 implementation of the Dice52-PQ post-quantum ratcheting protocol.
 ## Requirements
 
 - Python 3.9+
-- kyber-py (pure Python ML-KEM/Kyber implementation)
-- dilithium-py (pure Python ML-DSA/Dilithium implementation)
+- kyber-py (pure Python ML-KEM implementation)
+- dilithium-py (pure Python ML-DSA implementation)
 - pycryptodome (for ChaCha20-Poly1305, HKDF, SHA-256)
 
 ## Installation
@@ -62,7 +62,7 @@ kem_pub_b, kem_priv_b = generate_kem_keypair()
 ecdh_pub_a, ecdh_priv_a = generate_x25519_keypair()
 ecdh_pub_b, ecdh_priv_b = generate_x25519_keypair()
 
-# Hybrid identity keys (Dilithium3 + Ed25519): a signature needs both
+# Hybrid identity keys (ML-DSA-65 + Ed25519): a signature needs both
 # halves to verify
 id_pub_a, id_priv_a = generate_identity()
 id_pub_b, id_priv_b = generate_identity()
@@ -70,7 +70,7 @@ id_pub_b, id_priv_b = generate_identity()
 # Bob signs his prekeys with his identity key
 prekey_sig = sign_prekeys(id_priv_b, kem_pub_b, ecdh_pub_b)
 
-# Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+# Alice verifies Bob's prekeys, encapsulates to them (ML-KEM + X25519)
 # and signs the handshake transcript
 hs_msg, ss_alice, _ = initiator_handshake(
     kem_pub_b, ecdh_pub_b, prekey_sig, id_pub_b, id_priv_a, id_pub_a

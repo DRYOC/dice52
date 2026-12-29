@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-29
+
+All four clients now implement the final post-quantum standards, and a test runs whole sessions between them.
+
+A 0.3.1 client does **not** interoperate with a 0.3.0 client, not even of the same language: ML-KEM and ML-DSA are not byte-compatible with the Kyber and Dilithium revisions the clients used before. The protocol is still Version 3. Its key schedule and its test vectors are unchanged.
+
+### Fixed
+
+- **The clients could not talk to each other.** Each client took Kyber and Dilithium from a library of its language, and those libraries implemented different pre-standard revisions: the Go and Python clients produced 3293-byte signatures, the Rust and Java clients 3309-byte ones. Every client now uses ML-KEM-768 (FIPS 203) and ML-DSA-65 (FIPS 204). The ML-DSA half of a signature is pure ML-DSA with an empty context string (RFC Section 3.2).
+
+### Added
+
+- **Interoperability test**: `interop/run.py` starts one client as the initiator and another as the responder and relays a whole session between them: handshake, Ko enhancement, messages in both directions, a lost message, a tampered message, and a ratchet offered by each side with a forged response. It covers every ordered pair of clients, each client paired with itself included: 16 pairs, all of which pass at this release. Run it with `make interop`.
+- **Interop peers**: a small program in each client that plays one party of that session over JSON lines (`cmd/interop` in Go, `dice52-interop` in Rust, `dice52.interop` in Python, `io.dice52.Interop` in Java)
+- **`ParseIdentityPublicKey`**: decodes an identity public key from its 1984-byte encoding (all clients; names follow each language)
+
+### Changed
+
+- **Go**: `mlkem768` and `mldsa65` of `cloudflare/circl` replace `kyber768` and `dilithium/mode3`. Key types in the API change with them (`*mlkem768.PublicKey`, `*mldsa65.PublicKey` and their private keys).
+- **Rust**: `pqcrypto-mlkem` and `pqcrypto-mldsa` replace `pqcrypto-kyber` and `pqcrypto-dilithium`
+- **Python 3**: `ML_KEM_768` and `ML_DSA_65` replace `Kyber768` and `Dilithium3`, from the same `kyber-py` and `dilithium-py` packages
+- **Java**: BouncyCastle 1.80 (was 1.78.1), with its `mlkem` and `mldsa` classes
+- A signature is 3373 bytes in every client: 3309 bytes of ML-DSA-65 and 64 bytes of Ed25519
+- Comments, messages and documentation say ML-KEM and ML-DSA. Identifiers such as `KyberCT` keep their names.
+
+### Documentation
+
+- RFC Section 3.2 fixes the signature layout and how ML-DSA is used; Appendix A points to the interoperability test; Appendix B notes that clients before 0.3.1 do not interoperate with later ones
+- README: the interoperability test and how to run it
+
+---
+
 ## [0.3.0] - 2026-12-29
 
 Protocol Version 3. It is **not wire-compatible** with Version 2: signatures, identity keys, message keys, the associated data and the ratchet response change. See RFC Appendix B.1 for a side-by-side summary.
@@ -499,6 +531,7 @@ Protocol Version 2. It is **not wire-compatible** with Version 1: every derived 
 
 ---
 
+[0.3.1]: https://github.com/dryoc/dice52/releases/tag/0.3.1
 [0.3.0]: https://github.com/dryoc/dice52/releases/tag/0.3.0
 [0.2.0]: https://github.com/dryoc/dice52/releases/tag/0.2.0
 [0.1.10]: https://github.com/dryoc/dice52/releases/tag/v0.1.10

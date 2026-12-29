@@ -18,8 +18,8 @@ def main():
     """Run the Dice52 demo with hybrid KEM."""
     print("=== Dice52 PQ Ratchet Demo (Python) ===\n")
     
-    # Generate Kyber KEM key pairs for Alice and Bob
-    print("Generating Kyber768 key pairs...")
+    # Generate ML-KEM key pairs for Alice and Bob
+    print("Generating ML-KEM-768 key pairs...")
     kem_pub_a, kem_priv_a = generate_kem_keypair()
     kem_pub_b, kem_priv_b = generate_kem_keypair()
     
@@ -29,7 +29,7 @@ def main():
     ecdh_pub_b, ecdh_priv_b = generate_x25519_keypair()
     
     # Generate hybrid identity keys: a signature needs both halves to verify
-    print("Generating hybrid identity keys (Dilithium3 + Ed25519)...")
+    print("Generating hybrid identity keys (ML-DSA-65 + Ed25519)...")
     id_pub_a, id_priv_a = generate_identity()
     id_pub_b, id_priv_b = generate_identity()
     
@@ -38,7 +38,7 @@ def main():
     prekey_sig = sign_prekeys(id_priv_b, kem_pub_b, ecdh_pub_b)
 
     # Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
-    # (Kyber + X25519) and signs the handshake transcript
+    # (ML-KEM + X25519) and signs the handshake transcript
     print("Alice performing authenticated hybrid handshake...")
     hs_msg, ss_alice, _ = initiator_handshake(
         kem_pub_b, ecdh_pub_b, prekey_sig, id_pub_b, id_priv_a, id_pub_a
@@ -142,14 +142,14 @@ def main():
     print("\n--- Hybrid PQ Ratchet ---")
     print("Alice initiating hybrid ratchet...")
     ratchet_msg = alice.initiate_ratchet()
-    print(f"  Kyber public key size: {len(ratchet_msg.pub_key)} bytes")
+    print(f"  ML-KEM public key size: {len(ratchet_msg.pub_key)} bytes")
     if ratchet_msg.ecdh_pub:
         print(f"  X25519 public key size: {len(ratchet_msg.ecdh_pub)} bytes")
     print(f"  Signature size: {len(ratchet_msg.sig)} bytes")
     
     print("Bob responding to hybrid ratchet...")
     response = bob.respond_ratchet(ratchet_msg)
-    print(f"  Kyber ciphertext size: {len(response.ct)} bytes")
+    print(f"  ML-KEM ciphertext size: {len(response.ct)} bytes")
     print(f"  Key confirmation tag size: {len(response.confirm)} bytes")
     
     print("Alice finalizing hybrid ratchet...")

@@ -51,7 +51,7 @@ public class Kdf {
 
     /**
      * Hash the public values of one hybrid encapsulation (Section 3.1): the
-     * recipient's Kyber and X25519 public keys, the Kyber ciphertext and the
+     * recipient's ML-KEM and X25519 public keys, the ML-KEM ciphertext and the
      * sender's ephemeral X25519 public key.
      *
      * KC = SHA-256("Dice52-KEM-Context" || KEMPub_r || ECDHPub_r || CT_pq ||
@@ -63,7 +63,7 @@ public class Kdf {
     }
 
     /**
-     * Derive hybrid shared secret from Kyber and X25519 shared secrets, bound to
+     * Derive hybrid shared secret from ML-KEM and X25519 shared secrets, bound to
      * the public values of the exchange (Section 3.1).
      *
      * SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)

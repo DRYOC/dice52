@@ -4,7 +4,7 @@ import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.bouncycastle.pqc.crypto.crystals.kyber.*;
+import org.bouncycastle.pqc.crypto.mlkem.*;
 
 import java.nio.charset.StandardCharsets;
 import java.security.Security;
@@ -20,15 +20,15 @@ public class Demo {
 
         System.out.println("=== Dice52 PQ Ratchet Demo (Java) ===\n");
 
-        // Generate Kyber KEM key pairs for Alice and Bob
-        System.out.println("Generating Kyber768 key pairs...");
+        // Generate ML-KEM KEM key pairs for Alice and Bob
+        System.out.println("Generating ML-KEM-768 key pairs...");
         AsymmetricCipherKeyPair kemKeysA = Handshake.generateKemKeypair();
-        KyberPublicKeyParameters kemPubA = (KyberPublicKeyParameters) kemKeysA.getPublic();
-        KyberPrivateKeyParameters kemPrivA = (KyberPrivateKeyParameters) kemKeysA.getPrivate();
+        MLKEMPublicKeyParameters kemPubA = (MLKEMPublicKeyParameters) kemKeysA.getPublic();
+        MLKEMPrivateKeyParameters kemPrivA = (MLKEMPrivateKeyParameters) kemKeysA.getPrivate();
 
         AsymmetricCipherKeyPair kemKeysB = Handshake.generateKemKeypair();
-        KyberPublicKeyParameters kemPubB = (KyberPublicKeyParameters) kemKeysB.getPublic();
-        KyberPrivateKeyParameters kemPrivB = (KyberPrivateKeyParameters) kemKeysB.getPrivate();
+        MLKEMPublicKeyParameters kemPubB = (MLKEMPublicKeyParameters) kemKeysB.getPublic();
+        MLKEMPrivateKeyParameters kemPrivB = (MLKEMPrivateKeyParameters) kemKeysB.getPrivate();
 
         // Generate X25519 key pairs for hybrid KEM
         System.out.println("Generating X25519 key pairs...");
@@ -41,7 +41,7 @@ public class Demo {
         X25519PrivateKeyParameters ecdhPrivB = (X25519PrivateKeyParameters) ecdhKeysB.getPrivate();
 
         // Generate hybrid identity keys: a signature needs both halves to verify
-        System.out.println("Generating hybrid identity keys (Dilithium3 + Ed25519)...");
+        System.out.println("Generating hybrid identity keys (ML-DSA-65 + Ed25519)...");
         AsymmetricCipherKeyPair idKeysA = Handshake.generateIdentity();
         Types.IdentityPublicKey idPubA = (Types.IdentityPublicKey) idKeysA.getPublic();
         Types.IdentityPrivateKey idPrivA = (Types.IdentityPrivateKey) idKeysA.getPrivate();
@@ -55,7 +55,7 @@ public class Demo {
         byte[] prekeySig = Handshake.signPrekeys(idPrivB, kemPubB, ecdhPubB);
 
         // Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
-        // (Kyber + X25519) and signs the handshake transcript
+        // (ML-KEM + X25519) and signs the handshake transcript
         System.out.println("Alice performing authenticated hybrid handshake...");
         Handshake.HandshakeResult hsResult = Handshake.initiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB,
                 idPrivA, idPubA);
@@ -177,7 +177,7 @@ public class Demo {
         System.out.println("\n--- Hybrid PQ Ratchet ---");
         System.out.println("Alice initiating hybrid ratchet...");
         Types.RatchetMessage ratchetMsg = alice.initiateRatchet();
-        System.out.println("  Kyber public key size: " + ratchetMsg.pubKey.length + " bytes");
+        System.out.println("  ML-KEM public key size: " + ratchetMsg.pubKey.length + " bytes");
         if (ratchetMsg.ecdhPub != null) {
             System.out.println("  X25519 public key size: " + ratchetMsg.ecdhPub.length + " bytes");
         }
@@ -185,7 +185,7 @@ public class Demo {
 
         System.out.println("Bob responding to hybrid ratchet...");
         Types.RatchetMessage response = bob.respondRatchet(ratchetMsg);
-        System.out.println("  Kyber ciphertext size: " + response.ct.length + " bytes");
+        System.out.println("  ML-KEM ciphertext size: " + response.ct.length + " bytes");
         System.out.println("  Key confirmation tag size: " + response.confirm.length + " bytes");
 
         System.out.println("Alice finalizing hybrid ratchet...");

@@ -5,8 +5,8 @@
 //!
 //! ## Features
 //!
-//! - **Hybrid KEM**: Combines Kyber768 (post-quantum) with X25519 (classical) for defense-in-depth
-//! - **Hybrid signatures**: Dilithium3 (post-quantum) and Ed25519 (classical), both must verify
+//! - **Hybrid KEM**: Combines ML-KEM-768 (post-quantum) with X25519 (classical) for defense-in-depth
+//! - **Hybrid signatures**: ML-DSA-65 (post-quantum) and Ed25519 (classical), both must verify
 //! - Forward secrecy via ratcheting
 //! - Per-message fresh keys
 //! - ChaCha20-Poly1305 AEAD encryption

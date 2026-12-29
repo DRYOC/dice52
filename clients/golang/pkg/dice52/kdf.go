@@ -56,7 +56,7 @@ func be32(v uint32) []byte {
 }
 
 // KEMContext hashes the public values of one hybrid encapsulation (Section 3.1):
-// the recipient's Kyber and X25519 public keys, the Kyber ciphertext and the
+// the recipient's ML-KEM and X25519 public keys, the ML-KEM ciphertext and the
 // sender's ephemeral X25519 public key.
 // KC = SHA-256("Dice52-KEM-Context" || KEMPub_r || ECDHPub_r || CT_pq || ECDHPub_e)
 func KEMContext(kemPubRecipient, ecdhPubRecipient, kyberCT, ecdhPubSender []byte) []byte {
@@ -69,7 +69,7 @@ func KEMContext(kemPubRecipient, ecdhPubRecipient, kyberCT, ecdhPubSender []byte
 	return h.Sum(nil)
 }
 
-// DeriveHybridSharedSecret combines Kyber and X25519 shared secrets and binds
+// DeriveHybridSharedSecret combines ML-KEM and X25519 shared secrets and binds
 // them to the public values of the exchange (Section 3.1)
 // SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)
 func DeriveHybridSharedSecret(ssPQ, ssECDH, kemContext []byte) []byte {

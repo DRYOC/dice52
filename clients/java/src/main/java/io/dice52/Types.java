@@ -5,10 +5,11 @@ import com.google.gson.annotations.SerializedName;
 import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.DilithiumPrivateKeyParameters;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.DilithiumPublicKeyParameters;
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters;
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Types for the Dice52 protocol.
@@ -55,10 +56,10 @@ public class Types {
      * AsymmetricCipherKeyPair like the other key pairs.
      */
     public static class IdentityPublicKey extends AsymmetricKeyParameter {
-        public final DilithiumPublicKeyParameters mldsa;
+        public final MLDSAPublicKeyParameters mldsa;
         public final Ed25519PublicKeyParameters ed25519;
 
-        public IdentityPublicKey(DilithiumPublicKeyParameters mldsa, Ed25519PublicKeyParameters ed25519) {
+        public IdentityPublicKey(MLDSAPublicKeyParameters mldsa, Ed25519PublicKeyParameters ed25519) {
             super(false);
             this.mldsa = mldsa;
             this.ed25519 = ed25519;
@@ -71,16 +72,31 @@ public class Types {
         public byte[] getEncoded() {
             return Kdf.concat(mldsa.getEncoded(), ed25519.getEncoded());
         }
+
+        /**
+         * Decode an identity public key from the encoding getEncoded returns.
+         *
+         * @throws IllegalArgumentException if ik is not a valid encoding
+         */
+        public static IdentityPublicKey fromEncoded(byte[] ik) {
+            if (ik == null || ik.length != Constants.IDENTITY_PUBLIC_KEY_SIZE) {
+                throw new IllegalArgumentException("Invalid identity public key length");
+            }
+            int mldsaLen = ik.length - Ed25519PublicKeyParameters.KEY_SIZE;
+            return new IdentityPublicKey(
+                    new MLDSAPublicKeyParameters(Handshake.MLDSA_PARAMS, Arrays.copyOf(ik, mldsaLen)),
+                    new Ed25519PublicKeyParameters(ik, mldsaLen));
+        }
     }
 
     /**
      * A party's long-term hybrid signing key (Section 4).
      */
     public static class IdentityPrivateKey extends AsymmetricKeyParameter {
-        public final DilithiumPrivateKeyParameters mldsa;
+        public final MLDSAPrivateKeyParameters mldsa;
         public final Ed25519PrivateKeyParameters ed25519;
 
-        public IdentityPrivateKey(DilithiumPrivateKeyParameters mldsa, Ed25519PrivateKeyParameters ed25519) {
+        public IdentityPrivateKey(MLDSAPrivateKeyParameters mldsa, Ed25519PrivateKeyParameters ed25519) {
             super(true);
             this.mldsa = mldsa;
             this.ed25519 = ed25519;
@@ -92,7 +108,7 @@ public class Types {
      * Now includes X25519 public key for hybrid KEM.
      */
     public static class HandshakeMessage {
-        public byte[] kyberCt; // Kyber ciphertext
+        public byte[] kyberCt; // ML-KEM ciphertext
         public byte[] ecdhPub; // X25519 ephemeral public key (32 bytes)
         public byte[] sig; // Signature over the handshake transcript hash (Section 6.4)
 

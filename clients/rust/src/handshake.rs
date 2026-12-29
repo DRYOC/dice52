@@ -1,9 +1,9 @@
-//! Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid
-//! signatures (Dilithium3 + Ed25519).
+//! Handshake protocol using hybrid KEM (ML-KEM-768 + X25519) and hybrid
+//! signatures (ML-DSA-65 + Ed25519).
 
 use ed25519_dalek::{Signature, Signer, SigningKey};
-use pqcrypto_dilithium::dilithium3;
-use pqcrypto_kyber::kyber768;
+use pqcrypto_mldsa::mldsa65;
+use pqcrypto_mlkem::mlkem768;
 use pqcrypto_traits::kem::{Ciphertext, PublicKey as KemPublicKey, SharedSecret};
 use pqcrypto_traits::sign::DetachedSignature;
 use rand::rngs::OsRng;
@@ -23,7 +23,7 @@ use crate::types::{
 pub struct HybridEncapsulateResult {
     /// Combined hybrid shared secret
     pub ss_hybrid: Vec<u8>,
-    /// Kyber ciphertext
+    /// ML-KEM ciphertext
     pub kyber_ct: Vec<u8>,
     /// Our X25519 public key
     pub ecdh_pub: Vec<u8>,
@@ -59,7 +59,8 @@ pub fn x25519_shared_secret(our_priv: &[u8], peer_pub: &[u8]) -> Result<Vec<u8>>
 /// Signs data with both keys of a hybrid identity (Section 3.2):
 /// Sig = Sig_mldsa || Sig_ed25519
 pub(crate) fn sign(id_priv: &IdentityPrivateKey, data: &[u8]) -> Vec<u8> {
-    let mut sig = dilithium3::detached_sign(data, &id_priv.mldsa)
+    // Pure ML-DSA with an empty context string and hedged signing (FIPS 204)
+    let mut sig = mldsa65::detached_sign(data, &id_priv.mldsa)
         .as_bytes()
         .to_vec();
     sig.extend_from_slice(&id_priv.ed25519.sign(data).to_bytes());
@@ -67,20 +68,20 @@ pub(crate) fn sign(id_priv: &IdentityPrivateKey, data: &[u8]) -> Vec<u8> {
 }
 
 /// Accepts a hybrid signature only if both of its halves verify, so a forger
-/// has to break Dilithium and Ed25519 (Section 3.2)
+/// has to break ML-DSA and Ed25519 (Section 3.2)
 pub(crate) fn verify(id_pub: &IdentityPublicKey, data: &[u8], sig: &[u8]) -> bool {
     if sig.len() != SIGNATURE_SIZE {
         return false;
     }
-    let (mldsa_sig, ed25519_sig) = sig.split_at(dilithium3::signature_bytes());
+    let (mldsa_sig, ed25519_sig) = sig.split_at(mldsa65::signature_bytes());
 
-    dilithium3::DetachedSignature::from_bytes(mldsa_sig)
-        .is_ok_and(|sig| dilithium3::verify_detached_signature(&sig, data, &id_pub.mldsa).is_ok())
+    mldsa65::DetachedSignature::from_bytes(mldsa_sig)
+        .is_ok_and(|sig| mldsa65::verify_detached_signature(&sig, data, &id_pub.mldsa).is_ok())
         && Signature::from_slice(ed25519_sig)
             .is_ok_and(|sig| id_pub.ed25519.verify_strict(data, &sig).is_ok())
 }
 
-/// Sign the responder's Kyber and X25519 public keys with its identity key (Section 4.1)
+/// Sign the responder's ML-KEM and X25519 public keys with its identity key (Section 4.1)
 ///
 /// The initiator verifies this signature before it encapsulates, so it never
 /// sends a secret to keys the responder does not own.
@@ -88,14 +89,14 @@ pub(crate) fn verify(id_pub: &IdentityPublicKey, data: &[u8], sig: &[u8]) -> boo
 ///
 /// # Arguments
 /// * `id_priv` - Responder's identity private key for signing
-/// * `kem_pub` - Responder's Kyber public key
+/// * `kem_pub` - Responder's ML-KEM public key
 /// * `ecdh_pub` - Responder's X25519 public key
 ///
 /// # Returns
 /// Hybrid signature over the prekeys
 pub fn sign_prekeys(
     id_priv: &IdentityPrivateKey,
-    kem_pub: &kyber768::PublicKey,
+    kem_pub: &mlkem768::PublicKey,
     ecdh_pub: &[u8],
 ) -> Vec<u8> {
     let mut to_sign = SIG_CONTEXT_PREKEY.to_vec();
@@ -109,7 +110,7 @@ pub fn sign_prekeys(
 ///
 /// # Arguments
 /// * `id_pub` - Responder's identity public key for verification
-/// * `kem_pub` - Responder's Kyber public key
+/// * `kem_pub` - Responder's ML-KEM public key
 /// * `ecdh_pub` - Responder's X25519 public key
 /// * `sig` - Signature to verify
 ///
@@ -117,7 +118,7 @@ pub fn sign_prekeys(
 /// True if the signature is valid
 pub fn verify_prekeys(
     id_pub: &IdentityPublicKey,
-    kem_pub: &kyber768::PublicKey,
+    kem_pub: &mlkem768::PublicKey,
     ecdh_pub: &[u8],
     sig: &[u8],
 ) -> bool {
@@ -132,7 +133,7 @@ pub fn verify_prekeys(
 /// and sign the handshake transcript (Section 6.2)
 ///
 /// # Arguments
-/// * `peer_kem` - Peer's Kyber public key
+/// * `peer_kem` - Peer's ML-KEM public key
 /// * `peer_ecdh` - Peer's X25519 public key
 /// * `prekey_sig` - Peer's signature over `peer_kem` and `peer_ecdh`
 /// * `peer_id` - Peer's identity public key for verification
@@ -142,7 +143,7 @@ pub fn verify_prekeys(
 /// # Returns
 /// Tuple of (handshake_message, handshake_secret, our_ecdh_private_key)
 pub fn initiator_handshake(
-    peer_kem: &kyber768::PublicKey,
+    peer_kem: &mlkem768::PublicKey,
     peer_ecdh: &[u8],
     prekey_sig: &[u8],
     peer_id: &IdentityPublicKey,
@@ -157,8 +158,8 @@ pub fn initiator_handshake(
     // Generate ephemeral X25519 key pair
     let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
 
-    // Kyber encapsulation
-    let (ss_pq, ct) = kyber768::encapsulate(peer_kem);
+    // ML-KEM encapsulation
+    let (ss_pq, ct) = mlkem768::encapsulate(peer_kem);
 
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh)?;
@@ -204,8 +205,8 @@ pub fn initiator_handshake(
 ///
 /// # Arguments
 /// * `msg` - Received handshake message
-/// * `kem_priv` - Our Kyber private key
-/// * `kem_pub` - Our Kyber public key
+/// * `kem_priv` - Our ML-KEM private key
+/// * `kem_pub` - Our ML-KEM public key
 /// * `ecdh_priv` - Our X25519 private key
 /// * `ecdh_pub` - Our X25519 public key
 /// * `peer_id` - Peer's identity public key for verification
@@ -215,8 +216,8 @@ pub fn initiator_handshake(
 /// Handshake secret
 pub fn responder_handshake(
     msg: &HandshakeMessage,
-    kem_priv: &kyber768::SecretKey,
-    kem_pub: &kyber768::PublicKey,
+    kem_priv: &mlkem768::SecretKey,
+    kem_pub: &mlkem768::PublicKey,
     ecdh_priv: &[u8],
     ecdh_pub: &[u8],
     peer_id: &IdentityPublicKey,
@@ -238,11 +239,11 @@ pub fn responder_handshake(
         return Err(Dice52Error::InvalidHandshakeSignature);
     }
 
-    // Decapsulate Kyber
-    let ct = kyber768::Ciphertext::from_bytes(&msg.kyber_ct)
+    // Decapsulate ML-KEM
+    let ct = mlkem768::Ciphertext::from_bytes(&msg.kyber_ct)
         .map_err(|_| Dice52Error::KemError("invalid ciphertext".into()))?;
 
-    let ss_pq = kyber768::decapsulate(&ct, kem_priv);
+    let ss_pq = mlkem768::decapsulate(&ct, kem_priv);
 
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(ecdh_priv, &msg.ecdh_pub)?;
@@ -263,20 +264,20 @@ pub fn responder_handshake(
 /// Use [`initiator_handshake`] to establish a session.
 ///
 /// # Arguments
-/// * `peer_kem` - Peer's Kyber public key
+/// * `peer_kem` - Peer's ML-KEM public key
 /// * `peer_ecdh` - Peer's X25519 public key
 ///
 /// # Returns
 /// HybridEncapsulateResult containing hybrid shared secret, ciphertexts, and keys
 pub fn initiator_hybrid_encapsulate(
-    peer_kem: &kyber768::PublicKey,
+    peer_kem: &mlkem768::PublicKey,
     peer_ecdh: &[u8],
 ) -> Result<HybridEncapsulateResult> {
     // Generate ephemeral X25519 key pair
     let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
 
-    // Kyber encapsulation
-    let (ss_pq, ct) = kyber768::encapsulate(peer_kem);
+    // ML-KEM encapsulation
+    let (ss_pq, ct) = mlkem768::encapsulate(peer_kem);
 
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh)?;
@@ -299,28 +300,28 @@ pub fn initiator_hybrid_encapsulate(
 /// Responder hybrid decapsulate: Bob decapsulates using his private keys
 ///
 /// # Arguments
-/// * `kem_priv` - Our Kyber private key
-/// * `kem_pub` - Our Kyber public key, which the shared secret is bound to
+/// * `kem_priv` - Our ML-KEM private key
+/// * `kem_pub` - Our ML-KEM public key, which the shared secret is bound to
 /// * `ecdh_priv` - Our X25519 private key
 /// * `ecdh_pub` - Our X25519 public key, which the shared secret is bound to
-/// * `kyber_ct` - Received Kyber ciphertext
+/// * `kyber_ct` - Received ML-KEM ciphertext
 /// * `peer_ecdh_pub` - Peer's X25519 public key
 ///
 /// # Returns
 /// Hybrid shared secret
 pub fn responder_hybrid_decapsulate(
-    kem_priv: &kyber768::SecretKey,
-    kem_pub: &kyber768::PublicKey,
+    kem_priv: &mlkem768::SecretKey,
+    kem_pub: &mlkem768::PublicKey,
     ecdh_priv: &[u8],
     ecdh_pub: &[u8],
     kyber_ct: &[u8],
     peer_ecdh_pub: &[u8],
 ) -> Result<Vec<u8>> {
-    // Decapsulate Kyber
-    let ct = kyber768::Ciphertext::from_bytes(kyber_ct)
+    // Decapsulate ML-KEM
+    let ct = mlkem768::Ciphertext::from_bytes(kyber_ct)
         .map_err(|_| Dice52Error::KemError("invalid ciphertext".into()))?;
 
-    let ss_pq = kyber768::decapsulate(&ct, kem_priv);
+    let ss_pq = mlkem768::decapsulate(&ct, kem_priv);
 
     // X25519 key agreement
     let ss_ecdh = x25519_shared_secret(ecdh_priv, peer_ecdh_pub)?;
@@ -335,47 +336,47 @@ pub fn responder_hybrid_decapsulate(
     Ok(ss_hybrid.to_vec())
 }
 
-// Legacy functions for backwards compatibility (Kyber-only)
+// Legacy functions for backwards compatibility (ML-KEM-only)
 
-/// Initiator encapsulate: Alice encapsulates to Bob's public key (Kyber-only, legacy)
+/// Initiator encapsulate: Alice encapsulates to Bob's public key (ML-KEM-only, legacy)
 ///
 /// # Arguments
-/// * `peer_pub` - Peer's Kyber public key
+/// * `peer_pub` - Peer's ML-KEM public key
 ///
 /// # Returns
 /// Tuple of (shared_secret, ciphertext)
-pub fn initiator_encapsulate(peer_pub: &kyber768::PublicKey) -> (Vec<u8>, Vec<u8>) {
-    let (ss, ct) = kyber768::encapsulate(peer_pub);
+pub fn initiator_encapsulate(peer_pub: &mlkem768::PublicKey) -> (Vec<u8>, Vec<u8>) {
+    let (ss, ct) = mlkem768::encapsulate(peer_pub);
     (ss.as_bytes().to_vec(), ct.as_bytes().to_vec())
 }
 
-/// Responder decapsulate: Bob decapsulates using his private key (Kyber-only, legacy)
+/// Responder decapsulate: Bob decapsulates using his private key (ML-KEM-only, legacy)
 ///
 /// # Arguments
-/// * `our_priv` - Our Kyber private key
+/// * `our_priv` - Our ML-KEM private key
 /// * `ct` - Received ciphertext
 ///
 /// # Returns
 /// Shared secret
-pub fn responder_decapsulate(our_priv: &kyber768::SecretKey, ct: &[u8]) -> Result<Vec<u8>> {
-    let ct = kyber768::Ciphertext::from_bytes(ct)
+pub fn responder_decapsulate(our_priv: &mlkem768::SecretKey, ct: &[u8]) -> Result<Vec<u8>> {
+    let ct = mlkem768::Ciphertext::from_bytes(ct)
         .map_err(|_| Dice52Error::KemError("invalid ciphertext".into()))?;
 
-    let ss = kyber768::decapsulate(&ct, our_priv);
+    let ss = mlkem768::decapsulate(&ct, our_priv);
     Ok(ss.as_bytes().to_vec())
 }
 
-/// Generate a new Kyber768 key pair
-pub fn generate_kem_keypair() -> (kyber768::PublicKey, kyber768::SecretKey) {
-    kyber768::keypair()
+/// Generate a new ML-KEM-768 key pair
+pub fn generate_kem_keypair() -> (mlkem768::PublicKey, mlkem768::SecretKey) {
+    mlkem768::keypair()
 }
 
-/// Generate a new Dilithium3 key pair
-pub fn generate_signing_keypair() -> (dilithium3::PublicKey, dilithium3::SecretKey) {
-    dilithium3::keypair()
+/// Generate a new ML-DSA-65 key pair
+pub fn generate_signing_keypair() -> (mldsa65::PublicKey, mldsa65::SecretKey) {
+    mldsa65::keypair()
 }
 
-/// Generate a hybrid identity key pair: one Dilithium key and one Ed25519
+/// Generate a hybrid identity key pair: one ML-DSA key and one Ed25519
 /// key (Section 4)
 pub fn generate_identity() -> (IdentityPublicKey, IdentityPrivateKey) {
     let (mldsa_pub, mldsa_priv) = generate_signing_keypair();
@@ -403,8 +404,8 @@ pub(crate) mod tests {
 
     /// One party's long-term identity key and prekeys
     pub struct TestParty {
-        pub kem_pub: kyber768::PublicKey,
-        pub kem_priv: kyber768::SecretKey,
+        pub kem_pub: mlkem768::PublicKey,
+        pub kem_priv: mlkem768::SecretKey,
         pub ecdh_pub: Vec<u8>,
         pub ecdh_priv: Vec<u8>,
         pub id_pub: IdentityPublicKey,
@@ -522,7 +523,7 @@ pub(crate) mod tests {
         let bob = new_test_party();
         let eve = new_test_party();
 
-        let initiate = |kem_pub: &kyber768::PublicKey, ecdh_pub: &[u8], prekey_sig: &[u8]| {
+        let initiate = |kem_pub: &mlkem768::PublicKey, ecdh_pub: &[u8], prekey_sig: &[u8]| {
             initiator_handshake(
                 kem_pub,
                 ecdh_pub,
@@ -653,6 +654,17 @@ pub(crate) mod tests {
             "signature verified over other data"
         );
 
+        // An identity key survives its encoding, at the right length only
+        let ik = victim.id_pub.to_bytes();
+        assert!(
+            IdentityPublicKey::from_bytes(&ik).is_ok_and(|parsed| verify(&parsed, data, &sig)),
+            "a parsed identity key must verify the same signature"
+        );
+        assert!(
+            IdentityPublicKey::from_bytes(&ik[1..]).is_err(),
+            "a truncated identity key was parsed"
+        );
+
         for (name, half) in [
             (
                 "Ed25519",
@@ -662,7 +674,7 @@ pub(crate) mod tests {
                 },
             ),
             (
-                "Dilithium",
+                "ML-DSA",
                 IdentityPrivateKey {
                     mldsa: victim.id_priv.mldsa,
                     ed25519: forger.id_priv.ed25519.clone(),

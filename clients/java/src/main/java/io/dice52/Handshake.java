@@ -6,25 +6,25 @@ import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator;
 import org.bouncycastle.crypto.generators.X25519KeyPairGenerator;
 import org.bouncycastle.crypto.params.*;
 import org.bouncycastle.crypto.signers.Ed25519Signer;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
-import org.bouncycastle.pqc.crypto.crystals.kyber.*;
+import org.bouncycastle.pqc.crypto.mldsa.*;
+import org.bouncycastle.pqc.crypto.mlkem.*;
 
 import java.security.SecureRandom;
 import java.util.Arrays;
 
 /**
- * Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid
- * signatures (Dilithium3 + Ed25519).
+ * Handshake protocol using hybrid KEM (ML-KEM-768 + X25519) and hybrid
+ * signatures (ML-DSA-65 + Ed25519).
  */
 public class Handshake {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    // Kyber768 parameters
-    public static final KyberParameters KYBER_PARAMS = KyberParameters.kyber768;
+    // ML-KEM-768 parameters (FIPS 203)
+    public static final MLKEMParameters MLKEM_PARAMS = MLKEMParameters.ml_kem_768;
 
-    // Dilithium3 parameters
-    public static final DilithiumParameters DILITHIUM_PARAMS = DilithiumParameters.dilithium3;
+    // ML-DSA-65 parameters (FIPS 204), pure: not the pre-hash variant
+    public static final MLDSAParameters MLDSA_PARAMS = MLDSAParameters.ml_dsa_65;
 
     private Handshake() {
         // Utility class
@@ -71,29 +71,29 @@ public class Handshake {
     }
 
     /**
-     * Generate a new Kyber768 key pair.
-     * 
+     * Generate a new ML-KEM-768 key pair.
+     *
      * @return AsymmetricCipherKeyPair containing public and private keys
      */
     public static AsymmetricCipherKeyPair generateKemKeypair() {
-        KyberKeyPairGenerator gen = new KyberKeyPairGenerator();
-        gen.init(new KyberKeyGenerationParameters(SECURE_RANDOM, KYBER_PARAMS));
+        MLKEMKeyPairGenerator gen = new MLKEMKeyPairGenerator();
+        gen.init(new MLKEMKeyGenerationParameters(SECURE_RANDOM, MLKEM_PARAMS));
         return gen.generateKeyPair();
     }
 
     /**
-     * Generate a new Dilithium3 key pair.
-     * 
+     * Generate a new ML-DSA-65 key pair.
+     *
      * @return AsymmetricCipherKeyPair containing public and private keys
      */
     public static AsymmetricCipherKeyPair generateSigningKeypair() {
-        DilithiumKeyPairGenerator gen = new DilithiumKeyPairGenerator();
-        gen.init(new DilithiumKeyGenerationParameters(SECURE_RANDOM, DILITHIUM_PARAMS));
+        MLDSAKeyPairGenerator gen = new MLDSAKeyPairGenerator();
+        gen.init(new MLDSAKeyGenerationParameters(SECURE_RANDOM, MLDSA_PARAMS));
         return gen.generateKeyPair();
     }
 
     /**
-     * Generate a hybrid identity key pair: one Dilithium3 key and one Ed25519
+     * Generate a hybrid identity key pair: one ML-DSA-65 key and one Ed25519
      * key (Section 4).
      *
      * @return AsymmetricCipherKeyPair containing a Types.IdentityPublicKey and
@@ -107,9 +107,9 @@ public class Handshake {
         AsymmetricCipherKeyPair ed25519 = gen.generateKeyPair();
 
         return new AsymmetricCipherKeyPair(
-                new Types.IdentityPublicKey((DilithiumPublicKeyParameters) mldsa.getPublic(),
+                new Types.IdentityPublicKey((MLDSAPublicKeyParameters) mldsa.getPublic(),
                         (Ed25519PublicKeyParameters) ed25519.getPublic()),
-                new Types.IdentityPrivateKey((DilithiumPrivateKeyParameters) mldsa.getPrivate(),
+                new Types.IdentityPrivateKey((MLDSAPrivateKeyParameters) mldsa.getPrivate(),
                         (Ed25519PrivateKeyParameters) ed25519.getPrivate()));
     }
 
@@ -118,19 +118,27 @@ public class Handshake {
      * Sig = Sig_mldsa || Sig_ed25519
      */
     static byte[] sign(Types.IdentityPrivateKey idPriv, byte[] data) {
-        DilithiumSigner mldsa = new DilithiumSigner();
-        mldsa.init(true, idPriv.mldsa);
+        // Pure ML-DSA with hedged signing (FIPS 204). The context string is
+        // empty, which is what MLDSASigner uses when it is not given a
+        // ParametersWithContext.
+        MLDSASigner mldsa = new MLDSASigner();
+        mldsa.init(true, new ParametersWithRandom(idPriv.mldsa, SECURE_RANDOM));
+        mldsa.update(data, 0, data.length);
 
         Ed25519Signer ed25519 = new Ed25519Signer();
         ed25519.init(true, idPriv.ed25519);
         ed25519.update(data, 0, data.length);
 
-        return Kdf.concat(mldsa.generateSignature(data), ed25519.generateSignature());
+        try {
+            return Kdf.concat(mldsa.generateSignature(), ed25519.generateSignature());
+        } catch (org.bouncycastle.crypto.CryptoException e) {
+            throw new RuntimeException("Signing failed", e);
+        }
     }
 
     /**
      * Accept a hybrid signature only if both of its halves verify, so a forger
-     * has to break Dilithium and Ed25519 (Section 3.2).
+     * has to break ML-DSA and Ed25519 (Section 3.2).
      */
     static boolean verify(Types.IdentityPublicKey idPub, byte[] data, byte[] sig) {
         if (sig == null || sig.length != Constants.SIGNATURE_SIZE) {
@@ -138,24 +146,26 @@ public class Handshake {
         }
         int mldsaLen = sig.length - Ed25519PrivateKeyParameters.SIGNATURE_SIZE;
 
-        DilithiumSigner mldsa = new DilithiumSigner();
+        // Pure ML-DSA with an empty context string, as in sign
+        MLDSASigner mldsa = new MLDSASigner();
         mldsa.init(false, idPub.mldsa);
+        mldsa.update(data, 0, data.length);
 
         Ed25519Signer ed25519 = new Ed25519Signer();
         ed25519.init(false, idPub.ed25519);
         ed25519.update(data, 0, data.length);
 
-        return mldsa.verifySignature(data, Arrays.copyOfRange(sig, 0, mldsaLen))
+        return mldsa.verifySignature(Arrays.copyOfRange(sig, 0, mldsaLen))
                 && ed25519.verifySignature(Arrays.copyOfRange(sig, mldsaLen, sig.length));
     }
 
     /**
      * Initiator encapsulate: Alice encapsulates to Bob's public key (Section 7).
-     * 
+     *
      * @return EncapsulationResult containing shared secret and ciphertext
      */
-    public static EncapsulationResult initiatorEncapsulate(KyberPublicKeyParameters peerPub) {
-        KyberKEMGenerator kemGen = new KyberKEMGenerator(SECURE_RANDOM);
+    public static EncapsulationResult initiatorEncapsulate(MLKEMPublicKeyParameters peerPub) {
+        MLKEMGenerator kemGen = new MLKEMGenerator(SECURE_RANDOM);
         org.bouncycastle.crypto.SecretWithEncapsulation encap = kemGen.generateEncapsulated(peerPub);
         return new EncapsulationResult(encap.getSecret(), encap.getEncapsulation());
     }
@@ -163,13 +173,13 @@ public class Handshake {
     /**
      * Responder decapsulate: Bob decapsulates using his private key (Section 7).
      */
-    public static byte[] responderDecapsulate(KyberPrivateKeyParameters ourPriv, byte[] ct) {
-        KyberKEMExtractor extractor = new KyberKEMExtractor(ourPriv);
+    public static byte[] responderDecapsulate(MLKEMPrivateKeyParameters ourPriv, byte[] ct) {
+        MLKEMExtractor extractor = new MLKEMExtractor(ourPriv);
         return extractor.extractSecret(ct);
     }
 
     /**
-     * Sign the responder's Kyber and X25519 public keys with its identity key
+     * Sign the responder's ML-KEM and X25519 public keys with its identity key
      * (Section 4.1). The initiator verifies this signature before it
      * encapsulates, so it never sends a secret to keys the responder does not
      * own.
@@ -178,7 +188,7 @@ public class Handshake {
      */
     public static byte[] signPrekeys(
             Types.IdentityPrivateKey idPriv,
-            KyberPublicKeyParameters kemPub,
+            MLKEMPublicKeyParameters kemPub,
             X25519PublicKeyParameters ecdhPub) {
         return sign(idPriv, Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded()));
     }
@@ -188,7 +198,7 @@ public class Handshake {
      */
     public static boolean verifyPrekeys(
             Types.IdentityPublicKey idPub,
-            KyberPublicKeyParameters kemPub,
+            MLKEMPublicKeyParameters kemPub,
             X25519PublicKeyParameters ecdhPub,
             byte[] sig) {
         return verify(idPub, Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded()),
@@ -206,7 +216,7 @@ public class Handshake {
      *         private key
      */
     public static HandshakeResult initiatorHandshake(
-            KyberPublicKeyParameters peerKem,
+            MLKEMPublicKeyParameters peerKem,
             X25519PublicKeyParameters peerEcdh,
             byte[] prekeySig,
             Types.IdentityPublicKey peerId,
@@ -227,7 +237,7 @@ public class Handshake {
         X25519PrivateKeyParameters ecdhPriv = (X25519PrivateKeyParameters) ecdhKeyPair.getPrivate();
         byte[] ecdhPubBytes = ecdhPub.getEncoded();
 
-        // Kyber encapsulation
+        // ML-KEM encapsulation
         EncapsulationResult encapResult = initiatorEncapsulate(peerKem);
 
         // X25519 key agreement
@@ -259,8 +269,8 @@ public class Handshake {
      */
     public static byte[] responderHandshake(
             Types.HandshakeMessage msg,
-            KyberPrivateKeyParameters kemPriv,
-            KyberPublicKeyParameters kemPub,
+            MLKEMPrivateKeyParameters kemPriv,
+            MLKEMPublicKeyParameters kemPub,
             X25519PrivateKeyParameters ecdhPriv,
             X25519PublicKeyParameters ecdhPub,
             Types.IdentityPublicKey peerId,
@@ -276,7 +286,7 @@ public class Handshake {
             throw new Dice52Exception.InvalidHandshakeSignature("Handshake signature verification failed");
         }
 
-        // Decapsulate Kyber
+        // Decapsulate ML-KEM
         byte[] ssPq = responderDecapsulate(kemPriv, msg.kyberCt);
 
         // X25519 key agreement
@@ -296,7 +306,7 @@ public class Handshake {
      * identity. Use initiatorHandshake to establish a session.
      */
     public static HybridEncapsulationResult initiatorHybridEncapsulate(
-            KyberPublicKeyParameters peerKem,
+            MLKEMPublicKeyParameters peerKem,
             X25519PublicKeyParameters peerEcdh) {
         // Generate ephemeral X25519 key pair
         AsymmetricCipherKeyPair ecdhKeyPair = generateX25519Keypair();
@@ -304,7 +314,7 @@ public class Handshake {
         X25519PrivateKeyParameters ecdhPriv = (X25519PrivateKeyParameters) ecdhKeyPair.getPrivate();
         byte[] ecdhPubBytes = ecdhPub.getEncoded();
 
-        // Kyber encapsulation
+        // ML-KEM encapsulation
         EncapsulationResult encapResult = initiatorEncapsulate(peerKem);
 
         // X25519 key agreement
@@ -323,13 +333,13 @@ public class Handshake {
      * bound to.
      */
     public static byte[] responderHybridDecapsulate(
-            KyberPrivateKeyParameters kemPriv,
-            KyberPublicKeyParameters kemPub,
+            MLKEMPrivateKeyParameters kemPriv,
+            MLKEMPublicKeyParameters kemPub,
             X25519PrivateKeyParameters ecdhPriv,
             X25519PublicKeyParameters ecdhPub,
             byte[] kyberCt,
             byte[] peerEcdhPub) {
-        // Decapsulate Kyber
+        // Decapsulate ML-KEM
         byte[] ssPq = responderDecapsulate(kemPriv, kyberCt);
 
         // X25519 key agreement

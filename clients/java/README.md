@@ -9,7 +9,7 @@ A Java implementation of the Dice52-PQ post-quantum ratcheting protocol.
 
 ## Dependencies
 
-- Bouncy Castle (for ML-KEM/Kyber, ML-DSA/Dilithium, Ed25519, ChaCha20-Poly1305, HKDF)
+- Bouncy Castle (for ML-KEM, ML-DSA, Ed25519, ChaCha20-Poly1305, HKDF)
 - Gson (for JSON serialization)
 - JUnit 5 (for testing)
 
@@ -50,7 +50,7 @@ import io.dice52.*;
 byte[][] kemKeysA = Handshake.generateKemKeypair();
 byte[][] kemKeysB = Handshake.generateKemKeypair();
 
-// Identity keys are hybrid (Dilithium3 + Ed25519): a signature needs both halves to verify
+// Identity keys are hybrid (ML-DSA-65 + Ed25519): a signature needs both halves to verify
 AsymmetricCipherKeyPair idKeysA = Handshake.generateIdentity();
 Types.IdentityPublicKey idPubA = (Types.IdentityPublicKey) idKeysA.getPublic();
 Types.IdentityPrivateKey idPrivA = (Types.IdentityPrivateKey) idKeysA.getPrivate();

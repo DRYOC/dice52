@@ -1,9 +1,9 @@
-"""Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid signatures (Dilithium3 + Ed25519)."""
+"""Handshake protocol using hybrid KEM (ML-KEM-768 + X25519) and hybrid signatures (ML-DSA-65 + Ed25519)."""
 
 from typing import Tuple
 
-from kyber_py.kyber import Kyber768
-from dilithium_py.dilithium import Dilithium3
+from kyber_py.ml_kem import ML_KEM_768
+from dilithium_py.ml_dsa import ML_DSA_65
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -59,24 +59,24 @@ def x25519_shared_secret(our_priv: bytes, peer_pub: bytes) -> bytes:
 
 def generate_kem_keypair() -> Tuple[bytes, bytes]:
     """
-    Generate a new Kyber768 key pair.
-    
+    Generate a new ML-KEM-768 key pair.
+
     Returns:
         Tuple of (public_key, private_key)
     """
-    public_key, private_key = Kyber768.keygen()
+    public_key, private_key = ML_KEM_768.keygen()
     return public_key, private_key
 
 
 def generate_identity() -> Tuple[IdentityPublicKey, IdentityPrivateKey]:
     """
-    Generate a hybrid identity key pair: one Dilithium3 key and one
+    Generate a hybrid identity key pair: one ML-DSA-65 key and one
     Ed25519 key (Section 4).
 
     Returns:
         Tuple of (public_key, private_key)
     """
-    mldsa_pub, mldsa_priv = Dilithium3.keygen()
+    mldsa_pub, mldsa_priv = ML_DSA_65.keygen()
     ed_priv = Ed25519PrivateKey.generate()
     return (
         IdentityPublicKey(mldsa=mldsa_pub, ed25519=ed_priv.public_key().public_bytes_raw()),
@@ -90,8 +90,10 @@ def sign(id_priv: IdentityPrivateKey, data: bytes) -> bytes:
 
     Sig = Sig_mldsa || Sig_ed25519
     """
+    # Pure ML-DSA with an empty context string and hedged signing
+    # (FIPS 204): the defaults of ML_DSA_65.sign
     return (
-        Dilithium3.sign(id_priv.mldsa, data)
+        ML_DSA_65.sign(id_priv.mldsa, data)
         + Ed25519PrivateKey.from_private_bytes(id_priv.ed25519).sign(data)
     )
 
@@ -99,13 +101,13 @@ def sign(id_priv: IdentityPrivateKey, data: bytes) -> bytes:
 def verify(id_pub: IdentityPublicKey, data: bytes, sig: bytes) -> bool:
     """
     Accept a hybrid signature only if both of its halves verify, so a forger
-    has to break Dilithium and Ed25519 (Section 3.2).
+    has to break ML-DSA and Ed25519 (Section 3.2).
     """
     if len(sig) != SIGNATURE_SIZE:
         return False
     try:
         # The Ed25519 signature is the last 64 bytes
-        if not Dilithium3.verify(id_pub.mldsa, data, sig[:-64]):
+        if not ML_DSA_65.verify(id_pub.mldsa, data, sig[:-64]):
             return False
         Ed25519PublicKey.from_public_bytes(id_pub.ed25519).verify(sig[-64:], data)
         return True
@@ -120,12 +122,12 @@ def initiator_encapsulate(peer_pub: bytes) -> Tuple[bytes, bytes]:
     Initiator encapsulate: Alice encapsulates to Bob's public key (Section 7).
     
     Args:
-        peer_pub: Peer's Kyber public key
+        peer_pub: Peer's ML-KEM public key
         
     Returns:
         Tuple of (shared_secret, ciphertext)
     """
-    shared_secret, ciphertext = Kyber768.encaps(peer_pub)
+    shared_secret, ciphertext = ML_KEM_768.encaps(peer_pub)
     return shared_secret, ciphertext
 
 
@@ -134,19 +136,19 @@ def responder_decapsulate(our_priv: bytes, ct: bytes) -> bytes:
     Responder decapsulate: Bob decapsulates using his private key (Section 7).
     
     Args:
-        our_priv: Our Kyber private key
+        our_priv: Our ML-KEM private key
         ct: Received ciphertext
         
     Returns:
         Shared secret
     """
-    shared_secret = Kyber768.decaps(our_priv, ct)
+    shared_secret = ML_KEM_768.decaps(our_priv, ct)
     return shared_secret
 
 
 def sign_prekeys(id_priv: IdentityPrivateKey, kem_pub: bytes, ecdh_pub: bytes) -> bytes:
     """
-    Sign the responder's Kyber and X25519 public keys with its identity key (Section 4.1).
+    Sign the responder's ML-KEM and X25519 public keys with its identity key (Section 4.1).
 
     The initiator verifies this signature before it encapsulates, so it never
     sends a secret to keys the responder does not own.
@@ -154,7 +156,7 @@ def sign_prekeys(id_priv: IdentityPrivateKey, kem_pub: bytes, ecdh_pub: bytes) -
 
     Args:
         id_priv: Responder's identity private key
-        kem_pub: Responder's Kyber public key
+        kem_pub: Responder's ML-KEM public key
         ecdh_pub: Responder's X25519 public key
 
     Returns:
@@ -169,7 +171,7 @@ def verify_prekeys(id_pub: IdentityPublicKey, kem_pub: bytes, ecdh_pub: bytes, s
 
     Args:
         id_pub: Responder's identity public key
-        kem_pub: Responder's Kyber public key
+        kem_pub: Responder's ML-KEM public key
         ecdh_pub: Responder's X25519 public key
         sig: Prekey signature
 
@@ -192,7 +194,7 @@ def initiator_handshake(
     and sign the handshake transcript (Section 6.2).
 
     Args:
-        peer_kem: Peer's Kyber public key
+        peer_kem: Peer's ML-KEM public key
         peer_ecdh: Peer's X25519 public key
         prekey_sig: Peer's signature over peer_kem and peer_ecdh
         peer_id: Peer's identity public key
@@ -212,7 +214,7 @@ def initiator_handshake(
     # Generate ephemeral X25519 key pair
     ecdh_pub, ecdh_priv = generate_x25519_keypair()
 
-    # Kyber encapsulation
+    # ML-KEM encapsulation
     ss_pq, ct = initiator_encapsulate(peer_kem)
 
     # X25519 key agreement
@@ -248,8 +250,8 @@ def responder_handshake(
 
     Args:
         msg: Received handshake message
-        kem_priv: Our Kyber private key
-        kem_pub: Our Kyber public key
+        kem_priv: Our ML-KEM private key
+        kem_pub: Our ML-KEM public key
         ecdh_priv: Our X25519 private key
         ecdh_pub: Our X25519 public key
         peer_id: Peer's identity public key for verification
@@ -269,7 +271,7 @@ def responder_handshake(
     if not verify(peer_id, SIG_CONTEXT_HANDSHAKE + th, msg.sig):
         raise InvalidHandshakeSignature("Handshake signature verification failed")
 
-    # Decapsulate Kyber
+    # Decapsulate ML-KEM
     ss_pq = responder_decapsulate(kem_priv, msg.kyber_ct)
 
     # X25519 key agreement
@@ -291,7 +293,7 @@ def initiator_hybrid_encapsulate(peer_kem: bytes, peer_ecdh: bytes) -> Tuple[byt
     Use initiator_handshake to establish a session.
 
     Args:
-        peer_kem: Peer's Kyber public key
+        peer_kem: Peer's ML-KEM public key
         peer_ecdh: Peer's X25519 public key
         
     Returns:
@@ -300,7 +302,7 @@ def initiator_hybrid_encapsulate(peer_kem: bytes, peer_ecdh: bytes) -> Tuple[byt
     # Generate ephemeral X25519 key pair
     ecdh_pub, ecdh_priv = generate_x25519_keypair()
     
-    # Kyber encapsulation
+    # ML-KEM encapsulation
     ss_pq, ct = initiator_encapsulate(peer_kem)
     
     # X25519 key agreement
@@ -326,17 +328,17 @@ def responder_hybrid_decapsulate(
     Responder hybrid decapsulate: Bob decapsulates using his private keys.
 
     Args:
-        kem_priv: Our Kyber private key
-        kem_pub: Our Kyber public key, which the shared secret is bound to
+        kem_priv: Our ML-KEM private key
+        kem_pub: Our ML-KEM public key, which the shared secret is bound to
         ecdh_priv: Our X25519 private key
         ecdh_pub: Our X25519 public key, which the shared secret is bound to
-        kyber_ct: Received Kyber ciphertext
+        kyber_ct: Received ML-KEM ciphertext
         peer_ecdh_pub: Peer's X25519 public key
         
     Returns:
         Hybrid shared secret
     """
-    # Decapsulate Kyber
+    # Decapsulate ML-KEM
     ss_pq = responder_decapsulate(kem_priv, kyber_ct)
     
     # X25519 key agreement

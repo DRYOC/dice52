@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::Mutex;
-use pqcrypto_kyber::kyber768;
+use pqcrypto_mlkem::mlkem768;
 use pqcrypto_traits::kem::{Ciphertext, PublicKey as KemPublicKey, SharedSecret};
 
 use crate::crypto::{decrypt, encrypt, rand_bytes, zero_bytes};
@@ -54,10 +54,10 @@ struct SessionInner {
     /// Epoch counter
     epoch: u64,
 
-    /// Our KEM private key (Kyber)
-    kem_priv: kyber768::SecretKey,
-    /// Our KEM public key (Kyber)
-    kem_pub: kyber768::PublicKey,
+    /// Our KEM private key (ML-KEM)
+    kem_priv: mlkem768::SecretKey,
+    /// Our KEM public key (ML-KEM)
+    kem_pub: mlkem768::PublicKey,
 
     /// A ratchet message was sent and its response is awaited (Section 12.4)
     ratchet_pending: bool,
@@ -67,7 +67,7 @@ struct SessionInner {
     /// Our X25519 public key for hybrid KEM
     ecdh_pub: Vec<u8>,
 
-    /// Our identity private key (hybrid: Dilithium + Ed25519)
+    /// Our identity private key (hybrid: ML-DSA + Ed25519)
     id_priv: IdentityPrivateKey,
     /// Our identity public key - kept for potential future use
     #[allow(dead_code)]
@@ -106,8 +106,8 @@ impl Session {
         ko: [u8; 32],
         cks: [u8; 32],
         ckr: [u8; 32],
-        kem_pub: kyber768::PublicKey,
-        kem_priv: kyber768::SecretKey,
+        kem_pub: mlkem768::PublicKey,
+        kem_priv: mlkem768::SecretKey,
         id_pub: IdentityPublicKey,
         id_priv: IdentityPrivateKey,
         peer_id: IdentityPublicKey,
@@ -125,8 +125,8 @@ impl Session {
         ko: [u8; 32],
         cks: [u8; 32],
         ckr: [u8; 32],
-        kem_pub: kyber768::PublicKey,
-        kem_priv: kyber768::SecretKey,
+        kem_pub: mlkem768::PublicKey,
+        kem_priv: mlkem768::SecretKey,
         id_pub: IdentityPublicKey,
         id_priv: IdentityPrivateKey,
         peer_id: IdentityPublicKey,
@@ -171,8 +171,8 @@ impl Session {
         ko: [u8; 32],
         cks: [u8; 32],
         ckr: [u8; 32],
-        kem_pub: kyber768::PublicKey,
-        kem_priv: kyber768::SecretKey,
+        kem_pub: mlkem768::PublicKey,
+        kem_priv: mlkem768::SecretKey,
         ecdh_pub: Vec<u8>,
         ecdh_priv: Vec<u8>,
         _peer_ecdh_pub: Vec<u8>, // Stored for future ratchets
@@ -351,11 +351,11 @@ impl Session {
         Ok(pt)
     }
 
-    /// Initiate a hybrid PQ ratchet with Dilithium signature (Section 12.2)
+    /// Initiate a hybrid PQ ratchet with ML-DSA signature (Section 12.2)
     pub fn initiate_ratchet(&self) -> Result<RatchetMessage> {
         let mut inner = self.inner.lock();
 
-        // Generate new Kyber key pair
+        // Generate new ML-KEM key pair
         let (pub_key, priv_key) = generate_kem_keypair();
         inner.kem_priv = priv_key;
         inner.kem_pub = pub_key;
@@ -405,15 +405,15 @@ impl Session {
             return Err(Dice52Error::InvalidRatchetSignature);
         }
 
-        // Parse peer's new Kyber public key
-        let peer_pub = kyber768::PublicKey::from_bytes(pub_key_bytes)
+        // Parse peer's new ML-KEM public key
+        let peer_pub = mlkem768::PublicKey::from_bytes(pub_key_bytes)
             .map_err(|_| Dice52Error::KeyParseError("invalid KEM public key".into()))?;
 
         // Generate ephemeral X25519 key pair for response
         let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
 
-        // Kyber encapsulation
-        let (ss_pq, ct) = kyber768::encapsulate(&peer_pub);
+        // ML-KEM encapsulation
+        let (ss_pq, ct) = mlkem768::encapsulate(&peer_pub);
 
         // X25519 key agreement
         let ss_ecdh = x25519_shared_secret(&ecdh_priv, peer_ecdh_pub)?;
@@ -456,11 +456,11 @@ impl Session {
             "missing ECDH public key in ratchet response".into(),
         ))?;
 
-        // Decapsulate Kyber ciphertext
-        let ct = kyber768::Ciphertext::from_bytes(ct_bytes)
+        // Decapsulate ML-KEM ciphertext
+        let ct = mlkem768::Ciphertext::from_bytes(ct_bytes)
             .map_err(|_| Dice52Error::KemError("invalid ciphertext".into()))?;
 
-        let ss_pq = kyber768::decapsulate(&ct, &inner.kem_priv);
+        let ss_pq = mlkem768::decapsulate(&ct, &inner.kem_priv);
 
         // X25519 key agreement with responder's ephemeral public key
         let ss_ecdh = x25519_shared_secret(&inner.ecdh_priv, peer_ecdh_pub)?;

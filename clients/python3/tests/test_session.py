@@ -14,6 +14,7 @@ from dice52 import (
     SIG_CONTEXT_HANDSHAKE,
     HandshakeMessage,
     IdentityPrivateKey,
+    IdentityPublicKey,
     ParanoidConfig,
     Session,
     rand_bytes,
@@ -376,6 +377,11 @@ def test_hybrid_signature_needs_both_halves():
     assert len(victim.id_pub.to_bytes()) == IDENTITY_PUBLIC_KEY_SIZE
     assert verify(victim.id_pub, data, sig)
     assert not verify(victim.id_pub, b"other data", sig)
+
+    # An identity key survives its encoding, at the right length only
+    assert verify(IdentityPublicKey.from_bytes(victim.id_pub.to_bytes()), data, sig)
+    with pytest.raises(ValueError):
+        IdentityPublicKey.from_bytes(victim.id_pub.to_bytes()[1:])
 
     # One of the victim's two keys is not enough to sign as the victim
     for half in (

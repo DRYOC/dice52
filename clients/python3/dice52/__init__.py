@@ -5,8 +5,8 @@ A quantum-safe ratchet protocol using hybrid KEM (ML-KEM + X25519) for key
 encapsulation and hybrid signatures (ML-DSA + Ed25519).
 
 Features:
-- Hybrid KEM: Combines Kyber768 (post-quantum) with X25519 (classical)
-- Hybrid signatures: Combines Dilithium3 (post-quantum) with Ed25519 (classical)
+- Hybrid KEM: Combines ML-KEM-768 (post-quantum) with X25519 (classical)
+- Hybrid signatures: Combines ML-DSA-65 (post-quantum) with Ed25519 (classical)
 - Forward secrecy via ratcheting
 - Per-message fresh keys
 - ChaCha20-Poly1305 AEAD encryption
@@ -91,7 +91,7 @@ from .handshake import (
 from .session import Session
 from .error import Dice52Error
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     # Constants
     "VERSION",

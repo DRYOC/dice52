@@ -9,8 +9,8 @@ use dice52::{
 fn main() {
     println!("=== Dice52 PQ Ratchet Demo ===\n");
 
-    // Generate Kyber KEM key pairs for Alice and Bob
-    println!("Generating Kyber768 key pairs...");
+    // Generate ML-KEM KEM key pairs for Alice and Bob
+    println!("Generating ML-KEM-768 key pairs...");
     let (kem_pub_a, kem_priv_a) = generate_kem_keypair();
     let (kem_pub_b, kem_priv_b) = generate_kem_keypair();
 
@@ -20,7 +20,7 @@ fn main() {
     let (ecdh_pub_b, ecdh_priv_b) = generate_x25519_keypair();
 
     // Generate hybrid identity keys: a signature needs both halves to verify
-    println!("Generating hybrid identity keys (Dilithium3 + Ed25519)...");
+    println!("Generating hybrid identity keys (ML-DSA-65 + Ed25519)...");
     let (id_pub_a, id_priv_a) = generate_identity();
     let (id_pub_b, id_priv_b) = generate_identity();
 
@@ -29,7 +29,7 @@ fn main() {
     let prekey_sig = sign_prekeys(&id_priv_b, &kem_pub_b, &ecdh_pub_b);
 
     // Section 6.2: Alice verifies Bob's prekeys, encapsulates to them
-    // (Kyber + X25519) and signs the handshake transcript
+    // (ML-KEM + X25519) and signs the handshake transcript
     println!("Alice performing authenticated hybrid handshake...");
     let (hs_msg, ss_alice, _ecdh_priv) = initiator_handshake(
         &kem_pub_b,
@@ -167,7 +167,7 @@ fn main() {
     println!("Alice initiating hybrid ratchet...");
     let ratchet_msg = alice.initiate_ratchet().expect("Ratchet initiation failed");
     println!(
-        "  Kyber public key size: {} bytes",
+        "  ML-KEM public key size: {} bytes",
         ratchet_msg.pub_key.as_ref().unwrap().len()
     );
     if let Some(ecdh_pub) = &ratchet_msg.ecdh_pub {
@@ -183,7 +183,7 @@ fn main() {
         .respond_ratchet(&ratchet_msg)
         .expect("Ratchet response failed");
     println!(
-        "  Kyber ciphertext size: {} bytes",
+        "  ML-KEM ciphertext size: {} bytes",
         response.ct.as_ref().unwrap().len()
     );
     println!(

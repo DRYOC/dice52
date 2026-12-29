@@ -1,11 +1,11 @@
 [package]
 name = "dice52"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Quantum-safe ratchet protocol using ML-KEM (Kyber) and ML-DSA (Dilithium)"
 license = "MIT"
 repository = "https://github.com/dryoc/dice52"
-keywords = ["cryptography", "post-quantum", "ratchet", "kyber", "dilithium"]
+keywords = ["cryptography", "post-quantum", "ratchet", "ml-kem", "ml-dsa"]
 categories = ["cryptography"]
 
 [lib]
@@ -15,10 +15,14 @@ path = "src/lib.rs"
 name = "dice52-demo"
 path = "src/bin/dice52.rs"
 
+[[bin]]
+name = "dice52-interop"
+path = "src/bin/interop.rs"
+
 [dependencies]
 # Post-quantum cryptography
-pqcrypto-kyber = "0.8"
-pqcrypto-dilithium = "0.5"
+pqcrypto-mlkem = "0.1"
+pqcrypto-mldsa = "0.1"
 pqcrypto-traits = "0.3"
 
 # Classical cryptography (X25519 for hybrid KEM, Ed25519 for hybrid signatures)

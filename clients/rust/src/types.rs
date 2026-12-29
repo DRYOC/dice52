@@ -1,10 +1,12 @@
 //! Constants and types for the Dice52 protocol.
 
 use ed25519_dalek::{SigningKey, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
-use pqcrypto_dilithium::dilithium3;
+use pqcrypto_mldsa::mldsa65;
 use pqcrypto_traits::sign::PublicKey as SignPublicKey;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::Dice52Error;
 
 /// Protocol version
 pub const VERSION: u8 = 3;
@@ -55,8 +57,8 @@ pub const ROLE_INITIATOR: u8 = 0x01;
 pub const ROLE_RESPONDER: u8 = 0x02;
 
 /// Sizes of the hybrid identity key and signature (Section 3.2)
-pub const IDENTITY_PUBLIC_KEY_SIZE: usize = dilithium3::public_key_bytes() + PUBLIC_KEY_LENGTH;
-pub const SIGNATURE_SIZE: usize = dilithium3::signature_bytes() + SIGNATURE_LENGTH;
+pub const IDENTITY_PUBLIC_KEY_SIZE: usize = mldsa65::public_key_bytes() + PUBLIC_KEY_LENGTH;
+pub const SIGNATURE_SIZE: usize = mldsa65::signature_bytes() + SIGNATURE_LENGTH;
 
 /// Key length in bytes
 pub const KEY_LEN: usize = 32;
@@ -118,7 +120,7 @@ impl ParanoidConfig {
 /// Now includes X25519 public key for hybrid KEM
 #[derive(Clone, Debug)]
 pub struct HandshakeMessage {
-    /// Kyber ciphertext
+    /// ML-KEM ciphertext
     pub kyber_ct: Vec<u8>,
     /// X25519 ephemeral public key (32 bytes)
     pub ecdh_pub: Vec<u8>,
@@ -168,8 +170,8 @@ pub struct Header {
 /// A party's long-term hybrid verification key (Section 4)
 #[derive(Clone)]
 pub struct IdentityPublicKey {
-    /// Dilithium public key
-    pub mldsa: dilithium3::PublicKey,
+    /// ML-DSA public key
+    pub mldsa: mldsa65::PublicKey,
     /// Ed25519 public key
     pub ed25519: VerifyingKey,
 }
@@ -182,13 +184,29 @@ impl IdentityPublicKey {
         bytes.extend_from_slice(self.ed25519.as_bytes());
         bytes
     }
+
+    /// Decodes an identity public key from the encoding `to_bytes` returns
+    pub fn from_bytes(ik: &[u8]) -> Result<Self, Dice52Error> {
+        if ik.len() != IDENTITY_PUBLIC_KEY_SIZE {
+            return Err(Dice52Error::KeyParseError(
+                "invalid identity public key length".into(),
+            ));
+        }
+        let (mldsa, ed25519) = ik.split_at(mldsa65::public_key_bytes());
+        Ok(Self {
+            mldsa: mldsa65::PublicKey::from_bytes(mldsa)
+                .map_err(|e| Dice52Error::KeyParseError(e.to_string()))?,
+            ed25519: VerifyingKey::try_from(ed25519)
+                .map_err(|e| Dice52Error::KeyParseError(e.to_string()))?,
+        })
+    }
 }
 
 /// A party's long-term hybrid signing key (Section 4)
 #[derive(Clone)]
 pub struct IdentityPrivateKey {
-    /// Dilithium private key
-    pub mldsa: dilithium3::SecretKey,
+    /// ML-DSA private key
+    pub mldsa: mldsa65::SecretKey,
     /// Ed25519 private key
     pub ed25519: SigningKey,
 }

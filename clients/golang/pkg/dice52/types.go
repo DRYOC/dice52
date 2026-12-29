@@ -5,8 +5,8 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 const (
@@ -54,8 +54,8 @@ const (
 	RoleResponder byte = 0x02
 
 	// Sizes of the hybrid identity key and signature (Section 3.2)
-	IdentityPublicKeySize = mode3.PublicKeySize + ed25519.PublicKeySize
-	SignatureSize         = mode3.SignatureSize + ed25519.SignatureSize
+	IdentityPublicKeySize = mldsa65.PublicKeySize + ed25519.PublicKeySize
+	SignatureSize         = mldsa65.SignatureSize + ed25519.SignatureSize
 
 	KeyLen = 32
 
@@ -116,9 +116,9 @@ type Session struct {
 	Nr    uint64
 	Epoch uint64 // Section 5: Rekey epoch counter
 
-	// PQ ratchet keys (Kyber)
-	KEMPriv *kyber768.PrivateKey
-	KEMPub  *kyber768.PublicKey
+	// PQ ratchet keys (ML-KEM)
+	KEMPriv *mlkem768.PrivateKey
+	KEMPub  *mlkem768.PublicKey
 
 	// X25519 keys for hybrid KEM (Section 3.1)
 	ECDHPriv []byte // X25519 private key (32 bytes)
@@ -127,7 +127,7 @@ type Session struct {
 	// Peer's X25519 public key
 	PeerECDHPub []byte
 
-	// 🔐 Identity keys (hybrid: Dilithium + Ed25519)
+	// 🔐 Identity keys (hybrid: ML-DSA + Ed25519)
 	IDPriv *IdentityPrivateKey
 	IDPub  *IdentityPublicKey
 	PeerID *IdentityPublicKey
@@ -209,10 +209,10 @@ type Message struct {
 
 // RatchetMessage is used for hybrid PQ ratchet key exchange (Section 12)
 type RatchetMessage struct {
-	PubKey  []byte // Kyber public key (for initiator)
+	PubKey  []byte // ML-KEM public key (for initiator)
 	ECDHPub []byte // X25519 public key (32 bytes)
 	Sig     []byte // Signature over SessionID || Epoch || PubKey || ECDHPub
-	CT      []byte // Kyber ciphertext (for responder)
+	CT      []byte // ML-KEM ciphertext (for responder)
 	Confirm []byte // Key confirmation tag over the new keys (for responder)
 }
 
@@ -226,13 +226,13 @@ type Header struct {
 
 // IdentityPublicKey is a party's long-term hybrid verification key (Section 4)
 type IdentityPublicKey struct {
-	MLDSA   *mode3.PublicKey
+	MLDSA   *mldsa65.PublicKey
 	Ed25519 ed25519.PublicKey
 }
 
 // IdentityPrivateKey is a party's long-term hybrid signing key (Section 4)
 type IdentityPrivateKey struct {
-	MLDSA   *mode3.PrivateKey
+	MLDSA   *mldsa65.PrivateKey
 	Ed25519 ed25519.PrivateKey
 }
 
@@ -240,4 +240,17 @@ type IdentityPrivateKey struct {
 // IK = MLDSA_pub || Ed25519_pub (Section 3.2)
 func (k *IdentityPublicKey) Bytes() []byte {
 	return concat(k.MLDSA.Bytes(), k.Ed25519)
+}
+
+// ParseIdentityPublicKey decodes an identity public key from the encoding
+// Bytes returns
+func ParseIdentityPublicKey(ik []byte) (*IdentityPublicKey, error) {
+	if len(ik) != IdentityPublicKeySize {
+		return nil, errors.New("invalid identity public key length")
+	}
+	var mldsa mldsa65.PublicKey
+	if err := mldsa.UnmarshalBinary(ik[:mldsa65.PublicKeySize]); err != nil {
+		return nil, err
+	}
+	return &IdentityPublicKey{MLDSA: &mldsa, Ed25519: concat(ik[mldsa65.PublicKeySize:])}, nil
 }

@@ -2,17 +2,17 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use dice52::{derive_initial_keys, init_chain_keys, initiator_encapsulate, responder_decapsulate};
-use pqcrypto_kyber::kyber768;
+use pqcrypto_mlkem::mlkem768;
 
 fn bench_kem_operations(c: &mut Criterion) {
-    let (pub_key, priv_key) = kyber768::keypair();
+    let (pub_key, priv_key) = mlkem768::keypair();
 
-    c.bench_function("kyber768_encapsulate", |b| {
+    c.bench_function("mlkem768_encapsulate", |b| {
         b.iter(|| initiator_encapsulate(black_box(&pub_key)))
     });
 
     let (_, ct) = initiator_encapsulate(&pub_key);
-    c.bench_function("kyber768_decapsulate", |b| {
+    c.bench_function("mlkem768_decapsulate", |b| {
         b.iter(|| responder_decapsulate(black_box(&priv_key), black_box(&ct)))
     });
 }

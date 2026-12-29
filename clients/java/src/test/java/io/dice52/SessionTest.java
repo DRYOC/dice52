@@ -4,7 +4,7 @@ import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.bouncycastle.pqc.crypto.crystals.kyber.*;
+import org.bouncycastle.pqc.crypto.mlkem.*;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -30,8 +30,8 @@ class SessionTest {
      * One party's long-term identity key and prekeys.
      */
     private static class Party {
-        final KyberPublicKeyParameters kemPub;
-        final KyberPrivateKeyParameters kemPriv;
+        final MLKEMPublicKeyParameters kemPub;
+        final MLKEMPrivateKeyParameters kemPriv;
         final X25519PublicKeyParameters ecdhPub;
         final X25519PrivateKeyParameters ecdhPriv;
         final Types.IdentityPublicKey idPub;
@@ -39,8 +39,8 @@ class SessionTest {
 
         Party() {
             AsymmetricCipherKeyPair kemKeys = Handshake.generateKemKeypair();
-            kemPub = (KyberPublicKeyParameters) kemKeys.getPublic();
-            kemPriv = (KyberPrivateKeyParameters) kemKeys.getPrivate();
+            kemPub = (MLKEMPublicKeyParameters) kemKeys.getPublic();
+            kemPriv = (MLKEMPrivateKeyParameters) kemKeys.getPrivate();
 
             AsymmetricCipherKeyPair ecdhKeys = Handshake.generateX25519Keypair();
             ecdhPub = (X25519PublicKeyParameters) ecdhKeys.getPublic();
@@ -366,6 +366,14 @@ class SessionTest {
         assertFalse(Handshake.verify(victim.idPub, "other data".getBytes(StandardCharsets.UTF_8), sig),
                 "signature verified over other data");
 
+        // An identity key survives its encoding, at the right length only
+        byte[] ik = victim.idPub.getEncoded();
+        assertTrue(Handshake.verify(Types.IdentityPublicKey.fromEncoded(ik), data, sig),
+                "a parsed identity key must verify the same signature");
+        assertThrows(IllegalArgumentException.class,
+                () -> Types.IdentityPublicKey.fromEncoded(Arrays.copyOfRange(ik, 1, ik.length)),
+                "a truncated identity key was parsed");
+
         Types.IdentityPrivateKey ed25519Half = new Types.IdentityPrivateKey(
                 forger.idPriv.mldsa, victim.idPriv.ed25519);
         assertFalse(Handshake.verify(victim.idPub, data, Handshake.sign(ed25519Half, data)),
@@ -373,7 +381,7 @@ class SessionTest {
         Types.IdentityPrivateKey mldsaHalf = new Types.IdentityPrivateKey(
                 victim.idPriv.mldsa, forger.idPriv.ed25519);
         assertFalse(Handshake.verify(victim.idPub, data, Handshake.sign(mldsaHalf, data)),
-                "the victim's Dilithium key alone was enough to sign as the victim");
+                "the victim's ML-DSA key alone was enough to sign as the victim");
 
         for (int i : new int[] { 0, Constants.SIGNATURE_SIZE - 1 }) {
             byte[] bad = sig.clone();

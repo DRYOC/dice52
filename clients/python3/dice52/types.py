@@ -63,9 +63,9 @@ ROLE_INITIATOR: int = 0x01
 ROLE_RESPONDER: int = 0x02
 
 # Sizes of the hybrid identity key and signature (Section 3.2):
-# the Dilithium3 part followed by the Ed25519 part
+# the ML-DSA-65 part followed by the Ed25519 part
 IDENTITY_PUBLIC_KEY_SIZE: int = 1952 + 32
-SIGNATURE_SIZE: int = 3293 + 64
+SIGNATURE_SIZE: int = 3309 + 64
 
 
 @dataclass
@@ -99,7 +99,7 @@ class HandshakeMessage:
     Now includes X25519 public key for hybrid KEM.
     """
     
-    kyber_ct: bytes  # Kyber ciphertext
+    kyber_ct: bytes  # ML-KEM ciphertext
     ecdh_pub: bytes  # X25519 ephemeral public key (32 bytes)
     sig: bytes  # Signature over the handshake transcript hash (Section 6.4)
 
@@ -157,7 +157,7 @@ class Header:
 class IdentityPublicKey:
     """A party's long-term hybrid verification key (Section 4)."""
 
-    mldsa: bytes  # Dilithium3 public key (1952 bytes)
+    mldsa: bytes  # ML-DSA-65 public key (1952 bytes)
     ed25519: bytes  # Ed25519 public key (32 bytes)
 
     def to_bytes(self) -> bytes:
@@ -167,12 +167,20 @@ class IdentityPublicKey:
         """
         return self.mldsa + self.ed25519
 
+    @classmethod
+    def from_bytes(cls, ik: bytes) -> "IdentityPublicKey":
+        """Decode an identity public key from the encoding to_bytes returns."""
+        if len(ik) != IDENTITY_PUBLIC_KEY_SIZE:
+            raise ValueError("invalid identity public key length")
+        # The Ed25519 key is the last 32 bytes
+        return cls(mldsa=ik[:-32], ed25519=ik[-32:])
+
 
 @dataclass
 class IdentityPrivateKey:
     """A party's long-term hybrid signing key (Section 4)."""
 
-    mldsa: bytes  # Dilithium3 private key
+    mldsa: bytes  # ML-DSA-65 private key
     ed25519: bytes  # Ed25519 private key (32-byte seed)
 
 

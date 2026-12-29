@@ -4,13 +4,15 @@
 
 > ⚠️ **EXPERIMENTAL PROTOCOL** — Dice52-PQ is an experimental research protocol. It has not been audited, formally verified, or standardized. Do not use in production systems without independent security review.
 
-Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. It is a key agreement protocol that uses a **hybrid KEM** (ML-KEM/Kyber + X25519) and **hybrid signatures** (ML-DSA/Dilithium + Ed25519) to achieve quantum-resistant authenticated key exchange with classical security as a defense-in-depth.
+Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. It is a key agreement protocol that uses a **hybrid KEM** (ML-KEM-768 + X25519) and **hybrid signatures** (ML-DSA-65 + Ed25519) to achieve quantum-resistant authenticated key exchange with classical security as a defense-in-depth.
 
 **Goal:** A post-quantum, authenticated, forward-secret, per-message-key encryption protocol that preserves Dice52's Ko ordering concept.
 
-**Hybrid KEM:** The shared secret remains secure provided at least one of the component KEMs (Kyber or X25519) remains secure. This follows the industry-standard approach used in TLS 1.3 hybrids, Signal PQ experiments, and OpenSSH PQ mode.
+**Hybrid KEM:** The shared secret remains secure provided at least one of the component KEMs (ML-KEM or X25519) remains secure. This follows the industry-standard approach used in TLS 1.3 hybrids, Signal PQ experiments, and OpenSSH PQ mode.
 
 **Hybrid signatures:** A signature is accepted only if its ML-DSA half and its Ed25519 half both verify, so authentication holds provided at least one of the two signature schemes remains unforgeable.
+
+**Standard algorithms, tested across clients:** All four clients implement ML-KEM-768 (FIPS 203) and ML-DSA-65 (FIPS 204), and an [interoperability test](#interoperability-test) runs whole sessions between every pair of them.
 
 **Pre-shared key:** An optional 32-byte pre-shared key seeds the ordering key Ko, which keys every later derivation. With it, a session stays secret even if the hybrid KEM is broken, because that protection rests on no public-key assumption.
 
@@ -76,11 +78,11 @@ Dice52 is explicitly **NOT**:
 ### Foundation:
 Replace | With
 ---------|---------
-X25519 only | **Hybrid KEM** (ML-KEM/Kyber + X25519)
-Ed25519 only | **Hybrid signature** (ML-DSA/Dilithium + Ed25519)
+X25519 only | **Hybrid KEM** (ML-KEM-768 + X25519)
+Ed25519 only | **Hybrid signature** (ML-DSA-65 + Ed25519)
 DH ratchet | Hybrid KEM ratchet, confirmed by a key confirmation tag
 
-The hybrid KEM ensures security even if either Kyber or X25519 is broken individually. The hybrid signature does the same for authentication: forging one takes a break of both ML-DSA and Ed25519.
+The hybrid KEM ensures security even if either ML-KEM or X25519 is broken individually. The hybrid signature does the same for authentication: forging one takes a break of both ML-DSA and Ed25519.
 
 ### Dice52-PQ Ratchet RFC Specification:
 
@@ -99,7 +101,7 @@ Ko = HKDF(IKM = RK, salt = PSK, "Dice52-Ko")
 
 | | Without a PSK | With a PSK |
 |---|---|---|
-| To read a recorded session, an attacker must | Break Kyber and X25519 | Break Kyber and X25519 **and** obtain the PSK |
+| To read a recorded session, an attacker must | Break ML-KEM and X25519 | Break ML-KEM and X25519 **and** obtain the PSK |
 | The extra protection rests on | — | HKDF only (symmetric, no public-key assumption) |
 
 The PSK must reach both parties over a channel that does not depend on the KEM: out of band at pairing, by provisioning, or exported from an earlier session (`ExportResumptionPSK`, Section 7.3 of the RFC).
@@ -252,31 +254,31 @@ import (
 
 	"github.com/dryoc/dice52/clients/golang/pkg/dice52"
 
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
 )
 
 func main() {
-	// Generate Kyber KEM key pairs for Alice and Bob
-	pubA, privA, _ := kyber768.Scheme().GenerateKeyPair()
-	pubB, privB, _ := kyber768.Scheme().GenerateKeyPair()
+	// Generate ML-KEM KEM key pairs for Alice and Bob
+	pubA, privA, _ := mlkem768.Scheme().GenerateKeyPair()
+	pubB, privB, _ := mlkem768.Scheme().GenerateKeyPair()
 
-	kemPubA := pubA.(*kyber768.PublicKey)
-	kemPrivA := privA.(*kyber768.PrivateKey)
-	kemPubB := pubB.(*kyber768.PublicKey)
-	kemPrivB := privB.(*kyber768.PrivateKey)
+	kemPubA := pubA.(*mlkem768.PublicKey)
+	kemPrivA := privA.(*mlkem768.PrivateKey)
+	kemPubB := pubB.(*mlkem768.PublicKey)
+	kemPrivB := privB.(*mlkem768.PrivateKey)
 
 	// Generate X25519 key pairs for Alice and Bob (hybrid KEM)
 	ecdhPubA, ecdhPrivA, _ := dice52.GenerateX25519Keypair()
 	ecdhPubB, ecdhPrivB, _ := dice52.GenerateX25519Keypair()
 
-	// Generate hybrid identity key pairs (Dilithium + Ed25519)
+	// Generate hybrid identity key pairs (ML-DSA + Ed25519)
 	idPubA, idPrivA, _ := dice52.GenerateIdentity()
 	idPubB, idPrivB, _ := dice52.GenerateIdentity()
 
 	// Bob signs his prekeys with his identity key
 	prekeySig, _ := dice52.SignPrekeys(idPrivB, kemPubB, ecdhPubB)
 
-	// Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+	// Alice verifies Bob's prekeys, encapsulates to them (ML-KEM + X25519)
 	// and signs the handshake transcript
 	hsMsg, ssAlice, _, _ := dice52.InitiatorHandshake(kemPubB, ecdhPubB, prekeySig, idPubB, idPrivA, idPubA)
 
@@ -403,7 +405,7 @@ use dice52::{
 };
 
 fn main() {
-    // Generate Kyber KEM key pairs for Alice and Bob
+    // Generate ML-KEM KEM key pairs for Alice and Bob
     let (kem_pub_a, kem_priv_a) = generate_kem_keypair();
     let (kem_pub_b, kem_priv_b) = generate_kem_keypair();
 
@@ -411,14 +413,14 @@ fn main() {
     let (ecdh_pub_a, ecdh_priv_a) = generate_x25519_keypair();
     let (ecdh_pub_b, ecdh_priv_b) = generate_x25519_keypair();
 
-    // Generate hybrid identity key pairs (Dilithium + Ed25519)
+    // Generate hybrid identity key pairs (ML-DSA + Ed25519)
     let (id_pub_a, id_priv_a) = generate_identity();
     let (id_pub_b, id_priv_b) = generate_identity();
 
     // Bob signs his prekeys with his identity key
     let prekey_sig = sign_prekeys(&id_priv_b, &kem_pub_b, &ecdh_pub_b);
 
-    // Alice verifies Bob's prekeys, encapsulates to them (Kyber + X25519)
+    // Alice verifies Bob's prekeys, encapsulates to them (ML-KEM + X25519)
     // and signs the handshake transcript
     let (hs_msg, ss_alice, _) = initiator_handshake(
         &kem_pub_b,
@@ -540,6 +542,19 @@ cd clients/rust && cargo test
 
 ---
 
+## Interoperability Test
+
+`interop/run.py` starts one client as the initiator and another as the responder and relays a whole session between them: handshake, Ko enhancement, messages in both directions, a lost message, a tampered message, and a ratchet offered by each side with a forged response. It does this for every ordered pair of clients, each client paired with itself included.
+
+```bash
+make -C clients/python3   # once: the Python client's virtual environment
+make interop
+```
+
+Each client ships a small peer program for this: `cmd/interop` in Go, `dice52-interop` in Rust, `dice52.interop` in Python and `io.dice52.Interop` in Java. The commands they exchange are documented at the top of `interop/run.py`, so a new client only needs a peer to join the test.
+
+---
+
 ## Project Structure
 
 ```
@@ -547,6 +562,8 @@ dice52/
 ├── clients/
 │   ├── golang/                  # Go implementation
 │   │   ├── cmd/dice52/          # Go executable demo
+│   │   │   └── main.go
+│   │   ├── cmd/interop/         # Go interop peer
 │   │   │   └── main.go
 │   │   ├── pkg/dice52/          # Go library code
 │   │   │   ├── types.go         # Constants & types
@@ -568,7 +585,8 @@ dice52/
 │   │   │   ├── session.rs       # Session management
 │   │   │   ├── error.rs         # Error types
 │   │   │   └── bin/
-│   │   │       └── dice52.rs    # Rust demo executable
+│   │   │       ├── dice52.rs    # Rust demo executable
+│   │   │       └── interop.rs   # Rust interop peer
 │   │   ├── benches/
 │   │   │   └── benchmarks.rs    # Rust benchmarks
 │   │   ├── Cargo.toml           # Rust crate manifest
@@ -581,7 +599,8 @@ dice52/
 │   │   │   ├── handshake.py     # Handshake protocol
 │   │   │   ├── crypto.py        # ChaCha20-Poly1305 encryption
 │   │   │   ├── session.py       # Session management
-│   │   │   └── demo.py          # Demo executable
+│   │   │   ├── demo.py          # Demo executable
+│   │   │   └── interop.py       # Interop peer
 │   │   ├── tests/               # Unit tests
 │   │   ├── pyproject.toml       # Python package config
 │   │   ├── requirements.txt     # Dependencies
@@ -593,10 +612,13 @@ dice52/
 │       │   ├── Handshake.java   # Handshake protocol
 │       │   ├── Crypto.java      # ChaCha20-Poly1305 encryption
 │       │   ├── Session.java     # Session management
-│       │   └── Demo.java        # Demo executable
+│       │   ├── Demo.java        # Demo executable
+│       │   └── Interop.java     # Interop peer
 │       ├── src/test/java/       # Unit tests
 │       ├── pom.xml              # Maven config
 │       └── Makefile
+├── interop/
+│   └── run.py                   # Runs sessions between every pair of clients
 ├── Makefile                     # Build commands for Go/Rust
 ├── rfc-dice52-pq-protocol.md    # Protocol specification
 └── README.md
@@ -616,3 +638,4 @@ dice52/
 | `make all-build` | Build both Go and Rust |
 | `make all-test` | Test both Go and Rust |
 | `make all-clean` | Clean both Go and Rust |
+| `make interop` | Run a session between every pair of clients |

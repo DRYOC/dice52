@@ -29,13 +29,13 @@ Dice52-PQ is a **post-quantum authenticated ratcheting secure messaging protocol
 
 Dice52-PQ combines:
 
-* **Hybrid KEM** using **ML-KEM-768 (Kyber)** + **X25519** for key establishment and ratcheting
-* A **hybrid signature** using **ML-DSA-65 (Dilithium mode3)** + **Ed25519** for authentication
+* **Hybrid KEM** using **ML-KEM-768 (FIPS 203)** + **X25519** for key establishment and ratcheting
+* A **hybrid signature** using **ML-DSA-65 (FIPS 204)** + **Ed25519** for authentication
 * **HKDF-SHA-256** for key derivation
 * **ChaCha20-Poly1305** for authenticated encryption
 * An optional **pre-shared key (PSK)** that seeds the ordering key
 
-The hybrid KEM construction ensures that the shared secret remains secure provided **at least one** of the component KEMs remains secure (Kyber for post-quantum resistance, X25519 for classical security).
+The hybrid KEM construction ensures that the shared secret remains secure provided **at least one** of the component KEMs remains secure (ML-KEM for post-quantum resistance, X25519 for classical security).
 
 The hybrid signature gives authentication the same property. A signature is accepted only if both of its halves verify, so impersonating a party requires forging ML-DSA **and** Ed25519.
 
@@ -102,7 +102,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 | `X25519()`      | X25519 Diffie-Hellman function  |
 | `Sign()`, `Verify()` | Hybrid signature (Section 3.2) |
 | `SS_hybrid`     | Combined hybrid shared secret   |
-| `SS_pq`         | Post-quantum (Kyber) shared secret |
+| `SS_pq`         | Post-quantum (ML-KEM) shared secret |
 | `SS_ecdh`       | Classical (X25519) shared secret   |
 | `KC`            | Hybrid KEM context hash (Section 3.1) |
 | `TH`            | Handshake transcript hash (Section 6.4) |
@@ -125,7 +125,7 @@ Dice52-PQ employs a **hybrid KEM** construction combining classical and post-qua
 
 | Component | Algorithm | Purpose |
 | --------- | --------- | ------- |
-| Post-Quantum KEM | ML-KEM-768 (Kyber) | Quantum-resistant key agreement |
+| Post-Quantum KEM | ML-KEM-768 (FIPS 203) | Quantum-resistant key agreement |
 | Classical ECDH   | X25519             | Battle-tested classical security |
 
 The hybrid shared secret is computed as:
@@ -135,12 +135,12 @@ KC        = SHA-256("Dice52-KEM-Context" || KEMPub_r || ECDHPub_r || CT_pq || EC
 SS_hybrid = HKDF(SS_pq || SS_ecdh, "Dice52-Hybrid-SS" || KC)
 ```
 
-Where `KEMPub_r` and `ECDHPub_r` are the recipient's Kyber and X25519 public keys, `CT_pq` is the Kyber ciphertext and `ECDHPub_e` is the sender's ephemeral X25519 public key.
+Where `KEMPub_r` and `ECDHPub_r` are the recipient's ML-KEM and X25519 public keys, `CT_pq` is the ML-KEM ciphertext and `ECDHPub_e` is the sender's ephemeral X25519 public key.
 
 This construction ensures that:
-* The shared secret is secure if **either** Kyber **or** X25519 remains unbroken
-* Even if a quantum computer breaks X25519, the Kyber component protects the secret
-* Even if Kyber is broken (e.g., lattice attacks advance), X25519 protects the secret
+* The shared secret is secure if **either** ML-KEM **or** X25519 remains unbroken
+* Even if a quantum computer breaks X25519, the ML-KEM component protects the secret
+* Even if ML-KEM is broken (e.g., lattice attacks advance), X25519 protects the secret
 * The shared secret is bound to the exact keys and ciphertexts it was established over, so a secret from one exchange cannot be carried into another. This follows the reviewed hybrid constructions (X-Wing, KEM combiners).
 
 ### 3.2 Digital Signatures
@@ -149,7 +149,7 @@ Dice52-PQ signs with a **hybrid signature** that combines a post-quantum and a c
 
 | Component | Algorithm | Purpose |
 | --------- | --------- | ------- |
-| Post-Quantum Signature | ML-DSA-65 (Dilithium mode3) | Quantum-resistant authentication |
+| Post-Quantum Signature | ML-DSA-65 (FIPS 204) | Quantum-resistant authentication |
 | Classical Signature    | Ed25519                     | Battle-tested classical security |
 
 An identity key is one key pair of each algorithm. Both halves sign the same message:
@@ -161,14 +161,14 @@ Verify(M, Sig) = Verify_mldsa(M, Sig_mldsa) AND Verify_ed25519(M, Sig_ed25519)
 IK             = MLDSAPub || Ed25519Pub
 ```
 
-`Sig_ed25519` is the last 64 bytes of a signature and `Sig_mldsa` is everything before it. The length of `Sig_mldsa` is fixed by the ML-DSA parameter set: 3309 bytes for ML-DSA-65 as standardized in FIPS 204. A signature of any other total length MUST be rejected. `IK` is the encoding of an identity public key that enters the transcript hash (Section 6.4): the 1952-byte ML-DSA public key followed by the 32-byte Ed25519 public key.
+`Sig_mldsa` is the first 3309 bytes of a signature, the length of an ML-DSA-65 signature, and `Sig_ed25519` is the last 64 bytes. A hybrid signature is therefore 3373 bytes, and a signature of any other length MUST be rejected. `IK` is the encoding of an identity public key that enters the transcript hash (Section 6.4): the 1952-byte ML-DSA public key followed by the 32-byte Ed25519 public key.
 
 A verifier MUST check both halves and MUST reject the signature if either fails. A forger therefore has to break ML-DSA **and** Ed25519:
 
 * If Ed25519 is broken (e.g., by a quantum computer), ML-DSA protects authentication
 * If ML-DSA is broken (e.g., lattice attacks advance), Ed25519 protects authentication
 
-**Implementation note.** Each reference client takes the post-quantum signature from a library of its language, and these libraries implement different revisions of the algorithm: the Go and Python clients produce 3293-byte signatures (round 3 Dilithium3), the Rust and Java clients 3309-byte ones. A client cannot verify a signature of another length, so clients of the two groups cannot complete a handshake with each other. Whether two clients of the same group interoperate has not been tested. Aligning all clients on FIPS 204 is future work (Section 18.1).
+The ML-DSA half is pure ML-DSA as specified in FIPS 204, not the pre-hash variant, and its context string is empty. Signing may be hedged or deterministic: both produce signatures that verify the same way. Implementations MUST use the final standard. Signatures made with earlier revisions of the algorithm (Dilithium) do not verify under it.
 
 ### 3.3 Symmetric
 
@@ -210,7 +210,7 @@ A signature made for one purpose is therefore never valid for another.
 
 ### 4.1 Signed Prekeys
 
-The responder publishes a Kyber public key and an X25519 public key (its **prekeys**) for initiators to encapsulate to. The responder MUST sign them with its identity key:
+The responder publishes a ML-KEM public key and an X25519 public key (its **prekeys**) for initiators to encapsulate to. The responder MUST sign them with its identity key:
 
 ```
 PrekeySig = Sign("Dice52-PQ-Signature/prekey" || KEMPub_r || ECDHPub_r)
@@ -234,11 +234,11 @@ Each session maintains the following state:
 | `Nr`          | Receiving message counter          |
 | `Epoch`       | Rekey epoch counter                |
 | `SessionID`   | Fixed 32-bit session identifier    |
-| `KEMPub`      | Kyber public key                   |
-| `KEMPriv`     | Kyber private key                  |
+| `KEMPub`      | ML-KEM public key                   |
+| `KEMPriv`     | ML-KEM private key                  |
 | `ECDHPub`     | X25519 public key                  |
 | `ECDHPriv`    | X25519 private key                 |
-| `PeerKEMPub`  | Peer's Kyber public key            |
+| `PeerKEMPub`  | Peer's ML-KEM public key            |
 | `PeerECDHPub` | Peer's X25519 public key           |
 | `Role`        | Initiator or responder, fixed at the handshake |
 
@@ -262,7 +262,7 @@ Alice holds Bob's identity key `IK_r`, his prekeys `KEMPub_r` and `ECDHPub_r`, a
 
 1. Verify `PrekeySig` under `IK_r`. If verification fails, the handshake MUST be aborted.
 2. Generate ephemeral X25519 key pair: `(ECDHPriv, ECDHPub)`
-3. Kyber encapsulation: `Encapsulate(KEMPub_r)` → `(CT_pq, SS_pq)`
+3. ML-KEM encapsulation: `Encapsulate(KEMPub_r)` → `(CT_pq, SS_pq)`
 4. X25519 key agreement: `X25519(ECDHPriv, ECDHPub_r)` → `SS_ecdh`
 5. Derive the hybrid shared secret `SS_hybrid` (Section 3.1), with `KC` computed over `KEMPub_r`, `ECDHPub_r`, `CT_pq` and `ECDHPub`
 6. Compute the transcript hash:
@@ -288,7 +288,7 @@ Bob:
 
 1. Computes `TH` from Alice's identity key, his own identity key, his own prekeys, `KyberCT` and `ECDHPub`
 2. Verifies the hybrid signature over `"Dice52-PQ-Signature/handshake" || TH` using Alice's identity key
-3. Decapsulates Kyber ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
+3. Decapsulates ML-KEM ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
 4. X25519 key agreement: `X25519(Bob_ECDHPriv, Alice_ECDHPub)` → `SS_ecdh`
 5. Derives `SS_hybrid` (Section 3.1) and the handshake secret: `SS₀ = HKDF(SS_hybrid, "Dice52-Handshake-SS" || TH)`
 
@@ -331,7 +331,7 @@ via the Ko Enhancement Phase (Section 7.1) before session use.
 
 **Key schedule rule.** After the handshake, `Ko` is the HKDF salt of every derivation: chain keys (Section 8), message keys (Section 9), the ratchet (Section 12.5), the commit-reveal keys (Section 7.1) and the resumption secret (Section 7.3). The secret being ratcheted is the input keying material, and `info` carries public context only. HKDF-Extract is HMAC keyed by the salt, so each output is pseudorandom if **either** the input keying material **or** `Ko` is secret. `RK` alone never keys anything.
 
-**What the PSK provides.** With a secret PSK, `Ko` stays secret even from an adversary who recovers `SS₀`, for example by breaking both Kyber and X25519 on a recorded handshake. Every key that protects data is derived under `Ko`, so the session stays confidential. The PSK is symmetric, so this protection rests on no public-key hardness assumption.
+**What the PSK provides.** With a secret PSK, `Ko` stays secret even from an adversary who recovers `SS₀`, for example by breaking both ML-KEM and X25519 on a recorded handshake. Every key that protects data is derived under `Ko`, so the session stays confidential. The PSK is symmetric, so this protection rests on no public-key hardness assumption.
 
 The PSK:
 
@@ -575,14 +575,14 @@ The ratchet provides:
 
 Initiator:
 
-1. Generates new Kyber key pair: `(KEMPub, KEMPriv)`
+1. Generates new ML-KEM key pair: `(KEMPub, KEMPriv)`
 2. Generates new X25519 key pair: `(ECDHPub, ECDHPriv)`
 3. Signs both public keys, bound to the session and the current epoch: `Sign("Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KEMPub || ECDHPub)`
 4. Sends:
 
 ```
 RatchetMessage {
-    KyberPublicKey    // New Kyber public key
+    KyberPublicKey    // New ML-KEM public key
     ECDHPublicKey     // New X25519 public key (32 bytes)
     Signature         // Hybrid signature (Section 3.2)
 }
@@ -596,7 +596,7 @@ Responder:
 
 1. Verifies signature over `"Dice52-PQ-Signature/ratchet" || SessionID || Epoch || KyberPublicKey || ECDHPublicKey`, using its own session ID and epoch
 2. Generates ephemeral X25519 key pair for response: `(ECDHPub_resp, ECDHPriv_resp)`
-3. Kyber encapsulation: `Encapsulate(KyberPublicKey)` → `(CT_pq, SS_pq)`
+3. ML-KEM encapsulation: `Encapsulate(KyberPublicKey)` → `(CT_pq, SS_pq)`
 4. X25519 key agreement: `X25519(ECDHPriv_resp, ECDHPublicKey)` → `SS_ecdh`
 5. Derive hybrid shared secret `SSᵣ` (Section 3.1), with `KC` computed over the initiator's new public keys, `CT_pq` and the responder's ephemeral X25519 public key
 6. Derives the new keys and the key confirmation tag `Confirm` (Section 12.5)
@@ -605,7 +605,7 @@ Responder:
 
 ```
 RatchetResponse {
-    KyberCT           // Kyber ciphertext
+    KyberCT           // ML-KEM ciphertext
     ECDHPublicKey     // Responder's X25519 public key (32 bytes)
     Confirm           // Key confirmation tag (32 bytes)
 }
@@ -616,7 +616,7 @@ RatchetResponse {
 Initiator:
 
 1. Rejects the response unless a ratchet message of its own is still unanswered
-2. Decapsulates Kyber ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
+2. Decapsulates ML-KEM ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
 3. X25519 key agreement: `X25519(ECDHPriv, Responder_ECDHPub)` → `SS_ecdh`
 4. Derive hybrid shared secret `SSᵣ` (Section 3.1), with the same `KC`
 5. Derives the candidate keys `RK'` and `Ko'` and the tag `Confirm` (Section 12.5), without changing the session state
@@ -647,7 +647,7 @@ Both key derivations are keyed by the previous `Ko`. Entropy that entered throug
 
 The party that initiated the ratchet sends on `CKs` and receives on `CKr`.
 
-Note: `SSᵣ` is the hybrid shared secret combining both Kyber and X25519.
+Note: `SSᵣ` is the hybrid shared secret combining both ML-KEM and X25519.
 
 ---
 
@@ -686,7 +686,7 @@ Dice52-PQ provides:
 | Authentication                 | Yes    |
 | Forward Secrecy                | Yes    |
 | Post-Compromise Security       | Yes    |
-| Quantum Resistance             | Yes (Kyber component)   |
+| Quantum Resistance             | Yes (ML-KEM component)   |
 | Classical Security             | Yes (X25519 component)  |
 | Hybrid Security                | Yes (secure unless both broken) |
 | Identity Binding               | Yes (no unknown key-share) |
@@ -699,8 +699,8 @@ Dice52-PQ provides:
 
 The hybrid KEM construction provides security under the following assumptions:
 
-* **If X25519 is broken** (e.g., by a quantum computer): Kyber protects the shared secret
-* **If Kyber is broken** (e.g., lattice attacks advance): X25519 protects the shared secret
+* **If X25519 is broken** (e.g., by a quantum computer): ML-KEM protects the shared secret
+* **If ML-KEM is broken** (e.g., lattice attacks advance): X25519 protects the shared secret
 * **Both must be broken** to compromise the shared secret
 
 This follows the standard robust combiner approach, with the public values of the exchange bound into the derivation:
@@ -710,7 +710,7 @@ SS = KDF(SS₁ || SS₂, context = H(public keys || ciphertexts))
 
 Where `SS₁` and `SS₂` are independent shared secrets from different KEMs.
 
-The X25519 component adds nothing against an adversary able to break elliptic-curve discrete logarithms. Against that adversary the hybrid is as strong as Kyber alone, and protection that does not rest on Kyber comes from the pre-shared key (Section 7).
+The X25519 component adds nothing against an adversary able to break elliptic-curve discrete logarithms. Against that adversary the hybrid is as strong as ML-KEM alone, and protection that does not rest on ML-KEM comes from the pre-shared key (Section 7).
 
 ### 15.2 Hybrid Signature Security
 
@@ -775,7 +775,7 @@ Implementations MUST:
 
 ## 18. Conclusion
 
-Dice52-PQ is an **experimental** post-quantum ratcheting protocol that explores entropy-robust key derivation through the Ko (ordering key) concept. It employs a **hybrid KEM construction** combining ML-KEM-768 (Kyber) with X25519 to provide both quantum resistance and classical security.
+Dice52-PQ is an **experimental** post-quantum ratcheting protocol that explores entropy-robust key derivation through the Ko (ordering key) concept. It employs a **hybrid KEM construction** combining ML-KEM-768 (FIPS 203) with X25519 to provide both quantum resistance and classical security.
 
 The hybrid KEM ensures that the shared secret remains secure provided at least one of the component KEMs remains secure. This follows the industry-standard approach used in TLS 1.3 hybrid modes, Signal PQ experiments, and OpenSSH PQ mode.
 
@@ -792,7 +792,6 @@ For Dice52-PQ to mature beyond experimental status, the following would be requi
 * Independent cryptographic audit by qualified reviewers
 * Side-channel analysis and implementation hardening
 * Community review and feedback from CFRG or equivalent
-* All reference clients on the final FIPS 203 and FIPS 204 algorithms, checked by an interoperability test between the clients (Section 3.2)
 
 ### 18.2 Call for Review
 
@@ -803,6 +802,8 @@ The authors invite critical feedback on this specification. Weaknesses, alternat
 ## Appendix A. Test Vectors
 
 These known-answer vectors cover the key schedule. Every client implementation checks them.
+
+The handshake, the signatures, the ratchet and the message encryption involve fresh randomness and are not covered by fixed vectors. They are checked by the interoperability test in `interop/`, which runs whole sessions between every pair of client implementations.
 
 `fill(b, n)` is `n` bytes of value `b`.
 
@@ -862,6 +863,8 @@ Version 3 is not wire-compatible with Version 2.
 | Receiving | Order of the steps not specified; gaps in the message numbers not handled | State changes only after the AEAD accepts the message; lost messages are stepped over; numbers of 33 and above are rejected (Sections 11, 13, 14) |
 | Ko Enhancement before the first message | Required of the parties | Sending is refused until it completes (Section 7.1) |
 | Nonce | Layout not stated | Three 4-byte fields (Section 10.2) |
+
+Reference clients before release 0.3.1 took the post-quantum algorithms from libraries that implemented revisions older than the final standards (Kyber and Dilithium). They agree with this document on the key schedule but not on the bytes of ML-KEM and ML-DSA, so they do not interoperate with clients from 0.3.1 on, nor always with each other.
 
 ### B.2 Version 1 to Version 2
 

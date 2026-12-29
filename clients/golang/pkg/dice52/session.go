@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudflare/circl/kem/kyber/kyber768"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -203,19 +203,19 @@ func ratchetSignedData(sessionID uint32, epoch uint64, kemPub, ecdhPub []byte) [
 	return concat([]byte(SigContextRatchet), be32(sessionID), be64(epoch), kemPub, ecdhPub)
 }
 
-// InitiateRatchet starts a hybrid PQ ratchet with Dilithium signature (Section 12.2)
+// InitiateRatchet starts a hybrid PQ ratchet with ML-DSA signature (Section 12.2)
 func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Generate new Kyber key pair
-	pub, priv, err := kyber768.Scheme().GenerateKeyPair()
+	// Generate new ML-KEM key pair
+	pub, priv, err := mlkem768.Scheme().GenerateKeyPair()
 	if err != nil {
 		return nil, err
 	}
 
-	s.KEMPriv = priv.(*kyber768.PrivateKey)
-	s.KEMPub = pub.(*kyber768.PublicKey)
+	s.KEMPriv = priv.(*mlkem768.PrivateKey)
+	s.KEMPub = pub.(*mlkem768.PublicKey)
 
 	// Generate new X25519 key pair
 	ecdhPub, ecdhPriv, err := GenerateX25519Keypair()
@@ -249,8 +249,8 @@ func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
 		return nil, errors.New("ratchet signature invalid")
 	}
 
-	// Unmarshal peer's Kyber public key
-	peerPub, err := kyber768.Scheme().UnmarshalBinaryPublicKey(msg.PubKey)
+	// Unmarshal peer's ML-KEM public key
+	peerPub, err := mlkem768.Scheme().UnmarshalBinaryPublicKey(msg.PubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -264,8 +264,8 @@ func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
 		return nil, err
 	}
 
-	// Kyber encapsulation
-	ct, ssPQ, err := kyber768.Scheme().Encapsulate(peerPub)
+	// ML-KEM encapsulation
+	ct, ssPQ, err := mlkem768.Scheme().Encapsulate(peerPub)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +297,8 @@ func (s *Session) FinalizeRatchet(msg *RatchetMessage) error {
 		return errors.New("no ratchet in progress")
 	}
 
-	// Decapsulate Kyber ciphertext
-	ssPQ, err := kyber768.Scheme().Decapsulate(s.KEMPriv, msg.CT)
+	// Decapsulate ML-KEM ciphertext
+	ssPQ, err := mlkem768.Scheme().Decapsulate(s.KEMPriv, msg.CT)
 	if err != nil {
 		return err
 	}

@@ -6,7 +6,7 @@ import org.bouncycastle.crypto.params.AEADParameters;
 import org.bouncycastle.crypto.params.KeyParameter;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
-import org.bouncycastle.pqc.crypto.crystals.kyber.*;
+import org.bouncycastle.pqc.crypto.mlkem.*;
 
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -32,8 +32,8 @@ public class Session {
     private long nr; // Receive message counter
     private long epoch; // Epoch counter
 
-    private KyberPublicKeyParameters kemPub; // Our KEM public key
-    private KyberPrivateKeyParameters kemPriv; // Our KEM private key
+    private MLKEMPublicKeyParameters kemPub; // Our KEM public key
+    private MLKEMPrivateKeyParameters kemPriv; // Our KEM private key
     private X25519PublicKeyParameters ecdhPub; // Our X25519 public key for hybrid KEM
     private X25519PrivateKeyParameters ecdhPriv; // Our X25519 private key for hybrid KEM
     private Types.IdentityPublicKey idPub; // Our identity public key
@@ -59,8 +59,8 @@ public class Session {
             byte[] ko,
             byte[] cks,
             byte[] ckr,
-            KyberPublicKeyParameters kemPub,
-            KyberPrivateKeyParameters kemPriv,
+            MLKEMPublicKeyParameters kemPub,
+            MLKEMPrivateKeyParameters kemPriv,
             Types.IdentityPublicKey idPub,
             Types.IdentityPrivateKey idPriv,
             Types.IdentityPublicKey peerId,
@@ -104,8 +104,8 @@ public class Session {
             byte[] ko,
             byte[] cks,
             byte[] ckr,
-            KyberPublicKeyParameters kemPub,
-            KyberPrivateKeyParameters kemPriv,
+            MLKEMPublicKeyParameters kemPub,
+            MLKEMPrivateKeyParameters kemPriv,
             X25519PublicKeyParameters ecdhPub,
             X25519PrivateKeyParameters ecdhPriv,
             X25519PublicKeyParameters peerEcdhPub,
@@ -354,10 +354,10 @@ public class Session {
     public Types.RatchetMessage initiateRatchet() {
         lock.lock();
         try {
-            // Generate new Kyber key pair
+            // Generate new ML-KEM key pair
             AsymmetricCipherKeyPair keypair = Handshake.generateKemKeypair();
-            kemPub = (KyberPublicKeyParameters) keypair.getPublic();
-            kemPriv = (KyberPrivateKeyParameters) keypair.getPrivate();
+            kemPub = (MLKEMPublicKeyParameters) keypair.getPublic();
+            kemPriv = (MLKEMPrivateKeyParameters) keypair.getPrivate();
 
             // Generate new X25519 key pair
             AsymmetricCipherKeyPair ecdhKeypair = Handshake.generateX25519Keypair();
@@ -397,7 +397,7 @@ public class Session {
             }
 
             // Parse peer's public keys
-            KyberPublicKeyParameters peerKemPub = new KyberPublicKeyParameters(Handshake.KYBER_PARAMS, msg.pubKey);
+            MLKEMPublicKeyParameters peerKemPub = new MLKEMPublicKeyParameters(Handshake.MLKEM_PARAMS, msg.pubKey);
             X25519PublicKeyParameters peerEcdhPub = new X25519PublicKeyParameters(msg.ecdhPub, 0);
 
             // Generate ephemeral X25519 key pair for response
@@ -405,8 +405,8 @@ public class Session {
             X25519PublicKeyParameters respEcdhPub = (X25519PublicKeyParameters) respEcdhKeypair.getPublic();
             X25519PrivateKeyParameters respEcdhPriv = (X25519PrivateKeyParameters) respEcdhKeypair.getPrivate();
 
-            // Kyber encapsulation
-            KyberKEMGenerator kemGen = new KyberKEMGenerator(SECURE_RANDOM);
+            // ML-KEM encapsulation
+            MLKEMGenerator kemGen = new MLKEMGenerator(SECURE_RANDOM);
             org.bouncycastle.crypto.SecretWithEncapsulation encap = kemGen.generateEncapsulated(peerKemPub);
 
             // X25519 key agreement
@@ -444,8 +444,8 @@ public class Session {
                 throw new Dice52Exception.KemError("Missing ciphertext or ECDH key");
             }
 
-            // Decapsulate Kyber ciphertext
-            KyberKEMExtractor extractor = new KyberKEMExtractor(kemPriv);
+            // Decapsulate ML-KEM ciphertext
+            MLKEMExtractor extractor = new MLKEMExtractor(kemPriv);
             byte[] ssPq = extractor.extractSecret(msg.ct);
 
             // X25519 key agreement with responder's ephemeral public key
