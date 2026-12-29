@@ -2,7 +2,9 @@ package dice52
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 )
 
@@ -84,10 +86,8 @@ func TestHandshakeBindsIdentities(t *testing.T) {
 	}
 
 	// Eve signs the same handshake values as herself
-	eveID, _ := eve.idPub.MarshalBinary()
-	bobID, _ := bob.idPub.MarshalBinary()
 	bobKEM, _ := bob.kemPub.MarshalBinary()
-	th := TranscriptHash(eveID, bobID, bobKEM, bob.ecdhPub, msg.KyberCT, msg.ECDHPub)
+	th := TranscriptHash(eve.idPub.Bytes(), bob.idPub.Bytes(), bobKEM, bob.ecdhPub, msg.KyberCT, msg.ECDHPub)
 	forged := &HandshakeMessage{
 		KyberCT: msg.KyberCT,
 		ECDHPub: msg.ECDHPub,
@@ -169,16 +169,121 @@ func TestSessionWithPSK(t *testing.T) {
 	exchange(t, alice, bob, "still protected after a ratchet")
 }
 
+// The commit-reveal runs under keys derived from Ko, so two parties that hold
+// different PSKs cannot complete it, and neither sends a message.
 func TestSessionWithMismatchedPSK(t *testing.T) {
 	alice, bob := createTestSessionsWithPSK(t, RandBytes(PSKLen), RandBytes(PSKLen))
 
-	msg, err := alice.Send([]byte("hello"))
+	aliceCommit, err := alice.KoStartEnhancement()
+	if err != nil {
+		t.Fatalf("alice KoStartEnhancement failed: %v", err)
+	}
+	bobCommit, err := bob.KoStartEnhancement()
+	if err != nil {
+		t.Fatalf("bob KoStartEnhancement failed: %v", err)
+	}
+	if _, err := alice.KoProcessCommit(bobCommit); err == nil {
+		t.Error("alice accepted a commit made under another PSK")
+	}
+	if _, err := bob.KoProcessCommit(aliceCommit); err == nil {
+		t.Error("bob accepted a commit made under another PSK")
+	}
+	if _, err := alice.Send([]byte("hello")); err == nil {
+		t.Error("send must be refused while Ko enhancement has not completed")
+	}
+}
+
+// Section 7.1: no application message before the ordering key is enhanced
+func TestSendRequiresKoEnhancement(t *testing.T) {
+	alice, bob := createTestSessions(t)
+
+	if _, err := alice.Send([]byte("too early")); err == nil {
+		t.Fatal("send must be refused before Ko enhancement")
+	}
+	runKoEnhancement(t, alice, bob)
+	exchange(t, alice, bob, "after enhancement")
+	exchange(t, bob, alice, "and back")
+}
+
+// A hybrid signature verifies only if both halves do (Section 3.2), so
+// holding one of a party's two signing keys is not enough to sign as it.
+func TestHybridSignatureNeedsBothHalves(t *testing.T) {
+	victim := newTestParty(t)
+	forger := newTestParty(t)
+	data := []byte("signed data")
+
+	sig := sign(victim.idPriv, data)
+	if len(sig) != SignatureSize || len(victim.idPub.Bytes()) != IdentityPublicKeySize {
+		t.Fatalf("sizes = %d, %d, want %d, %d", len(sig), len(victim.idPub.Bytes()), SignatureSize, IdentityPublicKeySize)
+	}
+	if !verify(victim.idPub, data, sig) {
+		t.Fatal("a genuine signature must verify")
+	}
+	if verify(victim.idPub, []byte("other data"), sig) {
+		t.Error("signature verified over other data")
+	}
+
+	for name, half := range map[string]*IdentityPrivateKey{
+		"Ed25519":   {MLDSA: forger.idPriv.MLDSA, Ed25519: victim.idPriv.Ed25519},
+		"Dilithium": {MLDSA: victim.idPriv.MLDSA, Ed25519: forger.idPriv.Ed25519},
+	} {
+		if verify(victim.idPub, data, sign(half, data)) {
+			t.Errorf("the victim's %s key alone was enough to sign as the victim", name)
+		}
+	}
+
+	for _, i := range []int{0, SignatureSize - 1} {
+		bad := append([]byte(nil), sig...)
+		bad[i] ^= 0x01
+		if verify(victim.idPub, data, bad) {
+			t.Errorf("signature verified with byte %d altered", i)
+		}
+	}
+	if verify(victim.idPub, data, sig[:len(sig)-1]) {
+		t.Error("a truncated signature verified")
+	}
+}
+
+// A message that fails authentication must leave the receiver as it was
+// (Section 11). Before, one forged message replaced the receiving chain key
+// and every later genuine message failed.
+func TestForgedMessageLeavesSessionIntact(t *testing.T) {
+	alice, bob := createTestSessions(t)
+	runKoEnhancement(t, alice, bob)
+	exchange(t, alice, bob, "before the forgery")
+
+	for _, n := range []uint64{1, 7, DefaultMaxMessagesPerEpoch - 1, DefaultMaxMessagesPerEpoch} {
+		header, _ := json.Marshal(Header{Version: Version, MsgNum: n})
+		forged := &Message{
+			Header: base64.StdEncoding.EncodeToString(header),
+			Body:   base64.StdEncoding.EncodeToString(RandBytes(32)),
+		}
+		if _, err := bob.Receive(forged); err == nil {
+			t.Fatalf("forged message number %d accepted", n)
+		}
+	}
+
+	exchange(t, alice, bob, "after the forgery")
+}
+
+// Lost messages are stepped over and late ones are rejected (Sections 11, 14)
+func TestReceiveSkipsLostMessages(t *testing.T) {
+	alice, bob := createTestSessions(t)
+	runKoEnhancement(t, alice, bob)
+
+	lost, err := alice.Send([]byte("lost"))
 	if err != nil {
 		t.Fatalf("send failed: %v", err)
 	}
-	if _, err := bob.Receive(msg); err == nil {
-		t.Error("expected decryption failure when the two sides hold different PSKs")
+	if _, err := alice.Send([]byte("also lost")); err != nil {
+		t.Fatalf("send failed: %v", err)
 	}
+	exchange(t, alice, bob, "arrives")
+
+	if _, err := bob.Receive(lost); err == nil {
+		t.Error("a message older than one already received must be rejected")
+	}
+	exchange(t, alice, bob, "next")
 }
 
 // With a PSK, knowing the handshake secret is not enough to derive the keys:
@@ -192,6 +297,7 @@ func TestPSKSurvivesHandshakeSecretCompromise(t *testing.T) {
 	alice := newTestSession(t, a, b, ssAlice, psk, true)
 	bob := newTestSession(t, b, a, ssBob, psk, false)
 	attacker := newTestSession(t, b, a, ssBob, nil, false)
+	runKoEnhancement(t, alice, bob)
 
 	msg, err := alice.Send([]byte("secret"))
 	if err != nil {
@@ -226,6 +332,58 @@ func TestRatchet(t *testing.T) {
 
 	exchange(t, alice, bob, "after ratchet")
 	exchange(t, bob, alice, "and back")
+}
+
+// A ratchet response is taken only while a ratchet message of our own is
+// unanswered, only with a valid key confirmation tag, and only once
+// (Section 12.4).
+func TestRatchetResponseIsAuthenticated(t *testing.T) {
+	alice, bob := createTestSessions(t)
+	runKoEnhancement(t, alice, bob)
+
+	unsolicited := &RatchetMessage{CT: RandBytes(1088), ECDHPub: RandBytes(32), Confirm: RandBytes(KeyLen)}
+	if err := alice.FinalizeRatchet(unsolicited); err == nil {
+		t.Fatal("a ratchet response was accepted with no ratchet in progress")
+	}
+
+	init, err := alice.InitiateRatchet()
+	if err != nil {
+		t.Fatalf("InitiateRatchet failed: %v", err)
+	}
+
+	// While the ratchet is in progress, a response is taken only with the
+	// tag over the new keys, which needs the session's RK and Ko
+	forged := &RatchetMessage{CT: RandBytes(1088), ECDHPub: RandBytes(32), Confirm: RandBytes(KeyLen)}
+	if err := alice.FinalizeRatchet(forged); err == nil {
+		t.Fatal("a forged response to a ratchet in progress was accepted")
+	}
+
+	resp, err := bob.RespondRatchet(init)
+	if err != nil {
+		t.Fatalf("RespondRatchet failed: %v", err)
+	}
+	for name, altered := range map[string]RatchetMessage{
+		"confirmation tag": {CT: resp.CT, ECDHPub: resp.ECDHPub, Confirm: RandBytes(KeyLen)},
+		"X25519 key":       {CT: resp.CT, ECDHPub: RandBytes(32), Confirm: resp.Confirm},
+		"no tag":           {CT: resp.CT, ECDHPub: resp.ECDHPub},
+	} {
+		if err := alice.FinalizeRatchet(&altered); err == nil {
+			t.Fatalf("a response with an altered %s was accepted", name)
+		}
+	}
+
+	// The rejected responses changed nothing: the genuine one still completes
+	if err := alice.FinalizeRatchet(resp); err != nil {
+		t.Fatalf("FinalizeRatchet failed: %v", err)
+	}
+	if err := alice.FinalizeRatchet(resp); err == nil {
+		t.Fatal("a replayed ratchet response was accepted")
+	}
+
+	if alice.Epoch != 1 || bob.Epoch != 1 {
+		t.Errorf("epochs = %d, %d, want 1, 1", alice.Epoch, bob.Epoch)
+	}
+	exchange(t, alice, bob, "still in step")
 }
 
 func TestRatchetSignatureBoundToEpoch(t *testing.T) {
@@ -264,6 +422,9 @@ func TestParanoidReenhancement(t *testing.T) {
 
 	if !alice.NeedsKoReenhancement() || !bob.NeedsKoReenhancement() {
 		t.Fatal("both sessions should need Ko re-enhancement after the ratchet")
+	}
+	if _, err := alice.Send([]byte("too early")); err == nil {
+		t.Error("send must be refused while a Ko re-enhancement is due")
 	}
 
 	aliceCommit, err := alice.KoStartReenhancement()
@@ -327,6 +488,7 @@ func TestResumptionPSK(t *testing.T) {
 
 	// The exported value seeds Ko of the next session
 	next1, next2 := createTestSessionsWithPSK(t, pskAlice, pskBob)
+	runKoEnhancement(t, next1, next2)
 	exchange(t, next1, next2, "resumed")
 }
 
@@ -344,9 +506,9 @@ func TestKnownAnswerVectors(t *testing.T) {
 	ssPQ, ssECDH := fill(0x01, 32), fill(0x02, 32)
 	kemPub, ecdhPubR := fill(0x03, 1184), fill(0x04, 32)
 	kyberCT, ecdhPubI := fill(0x05, 1088), fill(0x06, 32)
-	idI, idR := fill(0x07, 1952), fill(0x08, 1952)
+	idI, idR := fill(0x07, IdentityPublicKeySize), fill(0x08, IdentityPublicKeySize)
 	psk, rI, rR, ssRatchet := fill(0x09, 32), fill(0x0a, 32), fill(0x0b, 32), fill(0x0c, 32)
-	const sessionID, epoch, n, dir = uint32(0x01020304), uint64(0), uint64(5), byte(0)
+	const sessionID, epoch, n, dir = uint32(0x01020304), uint64(0), uint64(5), RoleInitiator
 
 	kc := KEMContext(kemPub, ecdhPubR, kyberCT, ecdhPubI)
 	check("kem_context", kc, "ebf6908a757a552d616be2e7a33dd685e37d347bc733b73c45c3b893943a854e")
@@ -355,38 +517,41 @@ func TestKnownAnswerVectors(t *testing.T) {
 	check("ss_hybrid", ssHybrid, "2f91202633235a49ca23eb2573ddd53daaf53cab6e619d5a7696841a2466d5ad")
 
 	th := TranscriptHash(idI, idR, kemPub, ecdhPubR, kyberCT, ecdhPubI)
-	check("transcript_hash", th, "7d2375c84fe7e2dc16e72cc3bd2e8700ea54068fad44f93644c0cfecd6cb5a62")
+	check("transcript_hash", th, "dc19854570d443d4640e113e9f6d82162f0d8e2a91ab9e73398b9f79346d047b")
 
 	ss0 := DeriveHandshakeSecret(ssHybrid, th)
-	check("ss0", ss0, "8637c9c8e62e38ae3a5921ed7531c0d6d636dd3adb34ee6e3185874f2dd595e5")
+	check("ss0", ss0, "276fde9578d5fc682ad0d2a718a9d9de31df8ac49cadc35c633037ce4916328f")
 
 	rk, koNoPSK, _ := DeriveInitialKeys(ss0, nil)
-	check("rk", rk, "9d9ba28038cf316f43d98b1e1ca2efb2deb92f154dd6fc96b5470a7155070280")
-	check("ko_no_psk", koNoPSK, "33b2a45433f617f8d5756bef80236d75093e00ec5c9dd944b3d94e1ef197595f")
+	check("rk", rk, "67e288ca554f24a93fc00ca8de46464b5d073847ef8ac608886dd36df2c18915")
+	check("ko_no_psk", koNoPSK, "767ae26e0fa0f1521e47881a432e84ec1c7e2e39e366fc91a73d7d161253fcf5")
 
 	_, ko, _ := DeriveInitialKeys(ss0, psk)
-	check("ko", ko, "c97ef8b6197ef667e239417b0591f60f2629d866ef361d5d65a0c5fc7121a5ca")
+	check("ko", ko, "cdcf880089e3ba4474cb31d8c0a9cafecd4305a36df0863bb29e6bb7a4f57095")
 
 	cks, ckr := InitChainKeys(rk, ko)
-	check("cks", cks, "3661a6af9baac21464ce846fb4fedd5e4fe04418abd7c06fbafa1eab00793463")
-	check("ckr", ckr, "ce07c169720a0c584383b734aaadb85822a11ed0dcf8b6d85c0227c5a16d0207")
+	check("cks", cks, "66a92507bab110fd0b3c202f2c5fb63934561f11b93b19933bc71620bfd44cc9")
+	check("ckr", ckr, "786123816c9ec3f47b84e81559c667199fb9f82e2d48850def487e98400ee136")
+
+	check("associated_data", AssociatedData(epoch, n, dir), "030000000000000000000000000000000501")
 
 	ckNext, mk := CKtoMK(cks, ko, n, dir)
-	check("ck_next", ckNext, "a26e208c3ac69bcfa62e610e7e3a9756e2b0a2b6490106cdb4a1d9e603097db9")
-	check("mk", mk, "7aac00baba8867704cd1194c941b55d98541d0ff824a73b7c2c100b82e242ff0")
+	check("ck_next", ckNext, "bb10ed44318760afe18f478d8202e9c93d14f0b0d98212cad7a3aebcd435f4a4")
+	check("mk", mk, "1cef43405771368fcfe124e98a8b002c4857e8e79ae915014fb063ac903aabfd")
 
-	check("tk_initiator", DeriveKoCommitKey(rk, ko, RoleInitiator, epoch), "986117955a708048077101dfe7cc9b6707c532cdea7b287315455ac13b29eaad")
-	check("tk_responder", DeriveKoCommitKey(rk, ko, RoleResponder, epoch), "5b81cd6939f44d6a578287b513cc238985bd7211e10a28b92eb11bc963ff5c13")
+	check("tk_initiator", DeriveKoCommitKey(rk, ko, RoleInitiator, epoch), "a18c68adc59ecfce7a3d928f6b8c948ab4ec883dc1280e1215176fe38a1929a5")
+	check("tk_responder", DeriveKoCommitKey(rk, ko, RoleResponder, epoch), "0fef373853f95036971163f68f08f59cb7a45e4cc52181e36c8718fb1bd904c2")
 	check("commit_initiator", CommitEntropy(sessionID, RoleInitiator, epoch, rI), "d36f44eb6cf083f091f53c55cf46cb810a1d1784cfd835d8d2de29afa8dae226")
 
 	koEnhanced := DeriveEnhancedKo(ko, rI, rR)
-	check("ko_enhanced", koEnhanced, "4ca992f8c43d2a392bff9a84293ae909f3fd321864d50b27e496f53574fa173f")
+	check("ko_enhanced", koEnhanced, "819b2fb48dcf3344c7e2f2fb30f998817ae172286b07219b38a040f6f3b9ffee")
 
 	rkRatchet := RatchetRK(rk, ssRatchet, koEnhanced)
-	check("rk_ratchet", rkRatchet, "6bfdccd72f835148db1f721d3aa7d956138de0df4d66cef82c99150bd0209f48")
+	check("rk_ratchet", rkRatchet, "54d7aaadf047ee4d97a47469e285ab76903958f3744f748a0d8b8d61ee30b8f3")
 
 	koRatchet := DeriveKo(rkRatchet, koEnhanced)
-	check("ko_ratchet", koRatchet, "0c6f74f915634c9ba40146f9a2a7f9feaefa55decbece2c89d5c5d0337555a1b")
+	check("ko_ratchet", koRatchet, "077867b7c0371fcdeadfde56f4896253e85d971078811ef880a5ffe70ddba04a")
 
-	check("resumption_psk", DeriveResumptionPSK(rkRatchet, koRatchet), "168daa8f5f91ae0e607919f3dbacc7c2604e85a926a0ce457ac2ef1bf0d315cf")
+	check("ratchet_confirm", RatchetConfirm(rkRatchet, koRatchet), "11d4d96364d1a7689f2581b8e7e433a499eb934fc2acb78282fbf01a1ebb3e11")
+	check("resumption_psk", DeriveResumptionPSK(rkRatchet, koRatchet), "e1935b0830a596b6b4d6c75b434c5e2ae163e140caac06ba5d339b7368b717bc")
 }

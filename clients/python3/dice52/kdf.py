@@ -8,6 +8,7 @@ from Crypto.Hash import SHA256
 from Crypto.Protocol.KDF import HKDF
 
 from .types import (
+    VERSION,
     KEY_LEN,
     PSK_LEN,
     RK_INFO,
@@ -16,6 +17,7 @@ from .types import (
     CKR_INFO,
     MK_INFO,
     RK_RATCHET_INFO,
+    RATCHET_CONFIRM_INFO,
     HYBRID_SS_INFO,
     KEM_CONTEXT_INFO,
     TRANSCRIPT_INFO,
@@ -222,6 +224,42 @@ def ratchet_rk(old_rk: bytes, ss: bytes, ko: bytes) -> bytes:
     return hkdf_expand_with_salt(combined, ko, RK_RATCHET_INFO)
 
 
+def ratchet_confirm(new_rk: bytes, new_ko: bytes) -> bytes:
+    """
+    Derive the tag that proves the responder of a ratchet holds the new keys
+    (Section 12.5). The initiator checks it before it replaces its own keys,
+    so a response from anyone else changes nothing.
+
+    Confirm = HKDF(IKM = RK', salt = Ko', "Dice52-Ratchet-Confirm")
+
+    Args:
+        new_rk: Root key after the ratchet
+        new_ko: Ko value after the ratchet
+
+    Returns:
+        Key confirmation tag (32 bytes)
+    """
+    return hkdf_expand_with_salt(new_rk, new_ko, RATCHET_CONFIRM_INFO)
+
+
+def associated_data(epoch: int, n: int, dir_byte: int) -> bytes:
+    """
+    Encode the AEAD associated data of a message (Section 10.1).
+
+    AD = Version || Epoch || MessageNumber || dir
+
+    Args:
+        epoch: Epoch number
+        n: Message number
+        dir_byte: Role byte of the sender. A receiver passes its peer's role
+            and never takes it from the message.
+
+    Returns:
+        Associated data (18 bytes)
+    """
+    return bytes([VERSION]) + epoch.to_bytes(8, 'big') + n.to_bytes(8, 'big') + bytes([dir_byte])
+
+
 def ck_to_mk(ck: bytes, ko: bytes, n: int, dir_byte: int) -> Tuple[bytes, bytes]:
     """
     Derive the next chain key and a direction-bound message key (Section 9).
@@ -232,7 +270,7 @@ def ck_to_mk(ck: bytes, ko: bytes, n: int, dir_byte: int) -> Tuple[bytes, bytes]
         ck: Current chain key
         ko: Ko value
         n: Message number
-        dir_byte: Direction byte
+        dir_byte: Role byte of the sender
 
     Returns:
         Tuple of (next_chain_key, message_key)

@@ -1,17 +1,23 @@
-//! Handshake protocol using hybrid KEM (Kyber768 + X25519) and Dilithium3.
+//! Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid
+//! signatures (Dilithium3 + Ed25519).
 
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use pqcrypto_dilithium::dilithium3;
 use pqcrypto_kyber::kyber768;
 use pqcrypto_traits::kem::{Ciphertext, PublicKey as KemPublicKey, SharedSecret};
-use pqcrypto_traits::sign::{DetachedSignature, PublicKey as SignPublicKey};
+use pqcrypto_traits::sign::DetachedSignature;
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
+use crate::crypto::{rand_bytes, zero_bytes};
 use crate::error::{Dice52Error, Result};
 use crate::kdf::{
     derive_handshake_secret, derive_hybrid_shared_secret, kem_context, transcript_hash,
 };
-use crate::types::{HandshakeMessage, SIG_CONTEXT_HANDSHAKE, SIG_CONTEXT_PREKEY};
+use crate::types::{
+    HandshakeMessage, IdentityPrivateKey, IdentityPublicKey, SIGNATURE_SIZE, SIG_CONTEXT_HANDSHAKE,
+    SIG_CONTEXT_PREKEY,
+};
 
 /// Result of hybrid encapsulation
 pub struct HybridEncapsulateResult {
@@ -50,6 +56,30 @@ pub fn x25519_shared_secret(our_priv: &[u8], peer_pub: &[u8]) -> Result<Vec<u8>>
     Ok(shared.as_bytes().to_vec())
 }
 
+/// Signs data with both keys of a hybrid identity (Section 3.2):
+/// Sig = Sig_mldsa || Sig_ed25519
+pub(crate) fn sign(id_priv: &IdentityPrivateKey, data: &[u8]) -> Vec<u8> {
+    let mut sig = dilithium3::detached_sign(data, &id_priv.mldsa)
+        .as_bytes()
+        .to_vec();
+    sig.extend_from_slice(&id_priv.ed25519.sign(data).to_bytes());
+    sig
+}
+
+/// Accepts a hybrid signature only if both of its halves verify, so a forger
+/// has to break Dilithium and Ed25519 (Section 3.2)
+pub(crate) fn verify(id_pub: &IdentityPublicKey, data: &[u8], sig: &[u8]) -> bool {
+    if sig.len() != SIGNATURE_SIZE {
+        return false;
+    }
+    let (mldsa_sig, ed25519_sig) = sig.split_at(dilithium3::signature_bytes());
+
+    dilithium3::DetachedSignature::from_bytes(mldsa_sig)
+        .is_ok_and(|sig| dilithium3::verify_detached_signature(&sig, data, &id_pub.mldsa).is_ok())
+        && Signature::from_slice(ed25519_sig)
+            .is_ok_and(|sig| id_pub.ed25519.verify_strict(data, &sig).is_ok())
+}
+
 /// Sign the responder's Kyber and X25519 public keys with its identity key (Section 4.1)
 ///
 /// The initiator verifies this signature before it encapsulates, so it never
@@ -57,14 +87,14 @@ pub fn x25519_shared_secret(our_priv: &[u8], peer_pub: &[u8]) -> Result<Vec<u8>>
 /// Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
 ///
 /// # Arguments
-/// * `id_priv` - Responder's Dilithium private key for signing
+/// * `id_priv` - Responder's identity private key for signing
 /// * `kem_pub` - Responder's Kyber public key
 /// * `ecdh_pub` - Responder's X25519 public key
 ///
 /// # Returns
-/// Dilithium signature over the prekeys
+/// Hybrid signature over the prekeys
 pub fn sign_prekeys(
-    id_priv: &dilithium3::SecretKey,
+    id_priv: &IdentityPrivateKey,
     kem_pub: &kyber768::PublicKey,
     ecdh_pub: &[u8],
 ) -> Vec<u8> {
@@ -72,15 +102,13 @@ pub fn sign_prekeys(
     to_sign.extend_from_slice(kem_pub.as_bytes());
     to_sign.extend_from_slice(ecdh_pub);
 
-    dilithium3::detached_sign(&to_sign, id_priv)
-        .as_bytes()
-        .to_vec()
+    sign(id_priv, &to_sign)
 }
 
 /// Verify the responder's signature over its prekeys (Section 4.1)
 ///
 /// # Arguments
-/// * `id_pub` - Responder's Dilithium public key for verification
+/// * `id_pub` - Responder's identity public key for verification
 /// * `kem_pub` - Responder's Kyber public key
 /// * `ecdh_pub` - Responder's X25519 public key
 /// * `sig` - Signature to verify
@@ -88,7 +116,7 @@ pub fn sign_prekeys(
 /// # Returns
 /// True if the signature is valid
 pub fn verify_prekeys(
-    id_pub: &dilithium3::PublicKey,
+    id_pub: &IdentityPublicKey,
     kem_pub: &kyber768::PublicKey,
     ecdh_pub: &[u8],
     sig: &[u8],
@@ -97,8 +125,7 @@ pub fn verify_prekeys(
     to_verify.extend_from_slice(kem_pub.as_bytes());
     to_verify.extend_from_slice(ecdh_pub);
 
-    dilithium3::DetachedSignature::from_bytes(sig)
-        .is_ok_and(|sig| dilithium3::verify_detached_signature(&sig, &to_verify, id_pub).is_ok())
+    verify(id_pub, &to_verify, sig)
 }
 
 /// Initiator handshake: verify the peer's prekeys, hybrid encapsulation to them
@@ -108,9 +135,9 @@ pub fn verify_prekeys(
 /// * `peer_kem` - Peer's Kyber public key
 /// * `peer_ecdh` - Peer's X25519 public key
 /// * `prekey_sig` - Peer's signature over `peer_kem` and `peer_ecdh`
-/// * `peer_id` - Peer's Dilithium public key for verification
-/// * `id_priv` - Our Dilithium private key for signing
-/// * `id_pub` - Our Dilithium public key
+/// * `peer_id` - Peer's identity public key for verification
+/// * `id_priv` - Our identity private key for signing
+/// * `id_pub` - Our identity public key
 ///
 /// # Returns
 /// Tuple of (handshake_message, handshake_secret, our_ecdh_private_key)
@@ -118,9 +145,9 @@ pub fn initiator_handshake(
     peer_kem: &kyber768::PublicKey,
     peer_ecdh: &[u8],
     prekey_sig: &[u8],
-    peer_id: &dilithium3::PublicKey,
-    id_priv: &dilithium3::SecretKey,
-    id_pub: &dilithium3::PublicKey,
+    peer_id: &IdentityPublicKey,
+    id_priv: &IdentityPrivateKey,
+    id_pub: &IdentityPublicKey,
 ) -> Result<(HandshakeMessage, Vec<u8>, Vec<u8>)> {
     // Verify the peer's prekey signature
     if !verify_prekeys(peer_id, peer_kem, peer_ecdh, prekey_sig) {
@@ -147,8 +174,8 @@ pub fn initiator_handshake(
     // Sign the transcript hash, which covers both identities,
     // the peer's prekeys and both handshake values
     let th = transcript_hash(
-        id_pub.as_bytes(),
-        peer_id.as_bytes(),
+        &id_pub.to_bytes(),
+        &peer_id.to_bytes(),
         peer_kem.as_bytes(),
         peer_ecdh,
         ct_bytes,
@@ -157,7 +184,7 @@ pub fn initiator_handshake(
     let mut to_sign = SIG_CONTEXT_HANDSHAKE.to_vec();
     to_sign.extend_from_slice(&th);
 
-    let sig = dilithium3::detached_sign(&to_sign, id_priv);
+    let sig = sign(id_priv, &to_sign);
 
     // Bind the shared secret to the transcript
     let ss = derive_handshake_secret(&ss_hybrid, &th);
@@ -166,7 +193,7 @@ pub fn initiator_handshake(
         HandshakeMessage {
             kyber_ct: ct_bytes.to_vec(),
             ecdh_pub,
-            sig: sig.as_bytes().to_vec(),
+            sig,
         },
         ss.to_vec(),
         ecdh_priv,
@@ -181,8 +208,8 @@ pub fn initiator_handshake(
 /// * `kem_pub` - Our Kyber public key
 /// * `ecdh_priv` - Our X25519 private key
 /// * `ecdh_pub` - Our X25519 public key
-/// * `peer_id` - Peer's Dilithium public key for verification
-/// * `id_pub` - Our Dilithium public key
+/// * `peer_id` - Peer's identity public key for verification
+/// * `id_pub` - Our identity public key
 ///
 /// # Returns
 /// Handshake secret
@@ -192,13 +219,13 @@ pub fn responder_handshake(
     kem_pub: &kyber768::PublicKey,
     ecdh_priv: &[u8],
     ecdh_pub: &[u8],
-    peer_id: &dilithium3::PublicKey,
-    id_pub: &dilithium3::PublicKey,
+    peer_id: &IdentityPublicKey,
+    id_pub: &IdentityPublicKey,
 ) -> Result<Vec<u8>> {
     // Verify signature over the transcript hash
     let th = transcript_hash(
-        peer_id.as_bytes(),
-        id_pub.as_bytes(),
+        &peer_id.to_bytes(),
+        &id_pub.to_bytes(),
         kem_pub.as_bytes(),
         ecdh_pub,
         &msg.kyber_ct,
@@ -207,11 +234,9 @@ pub fn responder_handshake(
     let mut to_verify = SIG_CONTEXT_HANDSHAKE.to_vec();
     to_verify.extend_from_slice(&th);
 
-    let sig = dilithium3::DetachedSignature::from_bytes(&msg.sig)
-        .map_err(|_| Dice52Error::InvalidHandshakeSignature)?;
-
-    dilithium3::verify_detached_signature(&sig, &to_verify, peer_id)
-        .map_err(|_| Dice52Error::InvalidHandshakeSignature)?;
+    if !verify(peer_id, &to_verify, &msg.sig) {
+        return Err(Dice52Error::InvalidHandshakeSignature);
+    }
 
     // Decapsulate Kyber
     let ct = kyber768::Ciphertext::from_bytes(&msg.kyber_ct)
@@ -350,9 +375,31 @@ pub fn generate_signing_keypair() -> (dilithium3::PublicKey, dilithium3::SecretK
     dilithium3::keypair()
 }
 
+/// Generate a hybrid identity key pair: one Dilithium key and one Ed25519
+/// key (Section 4)
+pub fn generate_identity() -> (IdentityPublicKey, IdentityPrivateKey) {
+    let (mldsa_pub, mldsa_priv) = generate_signing_keypair();
+
+    let mut seed = rand_bytes(32);
+    let ed25519 = SigningKey::from_bytes(seed.as_slice().try_into().expect("seed is 32 bytes"));
+    zero_bytes(&mut seed);
+
+    (
+        IdentityPublicKey {
+            mldsa: mldsa_pub,
+            ed25519: ed25519.verifying_key(),
+        },
+        IdentityPrivateKey {
+            mldsa: mldsa_priv,
+            ed25519,
+        },
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::types::IDENTITY_PUBLIC_KEY_SIZE;
 
     /// One party's long-term identity key and prekeys
     pub struct TestParty {
@@ -360,14 +407,14 @@ pub(crate) mod tests {
         pub kem_priv: kyber768::SecretKey,
         pub ecdh_pub: Vec<u8>,
         pub ecdh_priv: Vec<u8>,
-        pub id_pub: dilithium3::PublicKey,
-        pub id_priv: dilithium3::SecretKey,
+        pub id_pub: IdentityPublicKey,
+        pub id_priv: IdentityPrivateKey,
     }
 
     pub fn new_test_party() -> TestParty {
         let (kem_pub, kem_priv) = generate_kem_keypair();
         let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
-        let (id_pub, id_priv) = generate_signing_keypair();
+        let (id_pub, id_priv) = generate_identity();
 
         TestParty {
             kem_pub,
@@ -558,8 +605,8 @@ pub(crate) mod tests {
 
         // Eve signs the same handshake values as herself
         let th = transcript_hash(
-            eve.id_pub.as_bytes(),
-            bob.id_pub.as_bytes(),
+            &eve.id_pub.to_bytes(),
+            &bob.id_pub.to_bytes(),
             bob.kem_pub.as_bytes(),
             &bob.ecdh_pub,
             &msg.kyber_ct,
@@ -568,9 +615,7 @@ pub(crate) mod tests {
         let mut to_sign = SIG_CONTEXT_HANDSHAKE.to_vec();
         to_sign.extend_from_slice(&th);
         let forged = HandshakeMessage {
-            sig: dilithium3::detached_sign(&to_sign, &eve.id_priv)
-                .as_bytes()
-                .to_vec(),
+            sig: sign(&eve.id_priv, &to_sign),
             ..msg
         };
 
@@ -586,5 +631,61 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_ne!(ss_alice, ss_bob);
+    }
+
+    /// A hybrid signature verifies only if both halves do (Section 3.2), so
+    /// holding one of a party's two signing keys is not enough to sign as it.
+    #[test]
+    fn test_hybrid_signature_needs_both_halves() {
+        let victim = new_test_party();
+        let forger = new_test_party();
+        let data = b"signed data";
+
+        let sig = sign(&victim.id_priv, data);
+        assert_eq!(sig.len(), SIGNATURE_SIZE);
+        assert_eq!(victim.id_pub.to_bytes().len(), IDENTITY_PUBLIC_KEY_SIZE);
+        assert!(
+            verify(&victim.id_pub, data, &sig),
+            "a genuine signature must verify"
+        );
+        assert!(
+            !verify(&victim.id_pub, b"other data", &sig),
+            "signature verified over other data"
+        );
+
+        for (name, half) in [
+            (
+                "Ed25519",
+                IdentityPrivateKey {
+                    mldsa: forger.id_priv.mldsa,
+                    ed25519: victim.id_priv.ed25519.clone(),
+                },
+            ),
+            (
+                "Dilithium",
+                IdentityPrivateKey {
+                    mldsa: victim.id_priv.mldsa,
+                    ed25519: forger.id_priv.ed25519.clone(),
+                },
+            ),
+        ] {
+            assert!(
+                !verify(&victim.id_pub, data, &sign(&half, data)),
+                "the victim's {name} key alone was enough to sign as the victim"
+            );
+        }
+
+        for i in [0, SIGNATURE_SIZE - 1] {
+            let mut bad = sig.clone();
+            bad[i] ^= 0x01;
+            assert!(
+                !verify(&victim.id_pub, data, &bad),
+                "signature verified with byte {i} altered"
+            );
+        }
+        assert!(
+            !verify(&victim.id_pub, data, &sig[..sig.len() - 1]),
+            "a truncated signature verified"
+        );
     }
 }

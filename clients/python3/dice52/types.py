@@ -6,7 +6,7 @@ import json
 
 
 # Protocol version
-VERSION: int = 2
+VERSION: int = 3
 
 # Key length in bytes
 KEY_LEN: int = 32
@@ -26,6 +26,7 @@ MK_INFO: bytes = b"Dice52-MK"
 
 # Ratchet info (Section 12)
 RK_RATCHET_INFO: bytes = b"Dice52-RK-Ratchet"
+RATCHET_CONFIRM_INFO: bytes = b"Dice52-Ratchet-Confirm"
 
 # Hybrid KEM info strings (Section 3.1, 3.4)
 HYBRID_SS_INFO: bytes = b"Dice52-Hybrid-SS"
@@ -55,10 +56,16 @@ SIG_CONTEXT_PREKEY: bytes = SIG_CONTEXT + b"/prekey"
 SIG_CONTEXT_HANDSHAKE: bytes = SIG_CONTEXT + b"/handshake"
 SIG_CONTEXT_RATCHET: bytes = SIG_CONTEXT + b"/ratchet"
 
-# Role bytes that separate the two directions of the Ko
-# commit-reveal exchange (Section 7.1)
+# Role bytes: who a party was in the handshake. They separate the two
+# directions of the Ko commit-reveal exchange (Section 7.1) and of the
+# application messages (Section 9).
 ROLE_INITIATOR: int = 0x01
 ROLE_RESPONDER: int = 0x02
+
+# Sizes of the hybrid identity key and signature (Section 3.2):
+# the Dilithium3 part followed by the Ed25519 part
+IDENTITY_PUBLIC_KEY_SIZE: int = 1952 + 32
+SIGNATURE_SIZE: int = 3293 + 64
 
 
 @dataclass
@@ -94,7 +101,7 @@ class HandshakeMessage:
     
     kyber_ct: bytes  # Kyber ciphertext
     ecdh_pub: bytes  # X25519 ephemeral public key (32 bytes)
-    sig: bytes  # Dilithium signature over the handshake transcript hash (Section 6.4)
+    sig: bytes  # Signature over the handshake transcript hash (Section 6.4)
 
 
 @dataclass
@@ -111,28 +118,30 @@ class RatchetMessage:
     
     pub_key: Optional[bytes] = None  # New KEM public key (for initiator)
     ecdh_pub: Optional[bytes] = None  # X25519 public key (32 bytes)
-    sig: Optional[bytes] = None  # Dilithium signature over session ID || epoch || pub_key || ecdh_pub
+    sig: Optional[bytes] = None  # Signature over session ID || epoch || pub_key || ecdh_pub
     ct: Optional[bytes] = None  # KEM ciphertext (for responder)
+    confirm: Optional[bytes] = None  # Key confirmation tag over the new keys (for responder)
 
 
 @dataclass
 class Header:
-    """Header includes all AD fields required by Section 11.1."""
-    
+    """
+    Header carries the public fields of a message. The associated data is
+    built from them and from the sender's role (Section 10.1).
+    """
+
     version: int  # Protocol version
     epoch: int  # Epoch number
     msg_num: int  # Message number
-    direction: str  # Direction ("send" or "receive")
-    
+
     def to_json(self) -> bytes:
         """Serialize header to JSON bytes."""
         return json.dumps({
             "v": self.version,
             "e": self.epoch,
             "n": self.msg_num,
-            "d": self.direction,
         }).encode()
-    
+
     @classmethod
     def from_json(cls, data: bytes) -> "Header":
         """Deserialize header from JSON bytes."""
@@ -141,8 +150,30 @@ class Header:
             version=d["v"],
             epoch=d["e"],
             msg_num=d["n"],
-            direction=d["d"],
         )
+
+
+@dataclass
+class IdentityPublicKey:
+    """A party's long-term hybrid verification key (Section 4)."""
+
+    mldsa: bytes  # Dilithium3 public key (1952 bytes)
+    ed25519: bytes  # Ed25519 public key (32 bytes)
+
+    def to_bytes(self) -> bytes:
+        """
+        Return the encoding that is hashed into the handshake transcript:
+        IK = MLDSA_pub || Ed25519_pub (Section 3.2).
+        """
+        return self.mldsa + self.ed25519
+
+
+@dataclass
+class IdentityPrivateKey:
+    """A party's long-term hybrid signing key (Section 4)."""
+
+    mldsa: bytes  # Dilithium3 private key
+    ed25519: bytes  # Ed25519 private key (32-byte seed)
 
 
 @dataclass

@@ -1,12 +1,22 @@
-"""Handshake protocol using hybrid KEM (Kyber768 + X25519) and Dilithium3."""
+"""Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid signatures (Dilithium3 + Ed25519)."""
 
 from typing import Tuple
 
 from kyber_py.kyber import Kyber768
 from dilithium_py.dilithium import Dilithium3
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-from .types import HandshakeMessage, RatchetMessage, SIG_CONTEXT_PREKEY, SIG_CONTEXT_HANDSHAKE
+from .types import (
+    HandshakeMessage,
+    RatchetMessage,
+    IdentityPublicKey,
+    IdentityPrivateKey,
+    SIGNATURE_SIZE,
+    SIG_CONTEXT_PREKEY,
+    SIG_CONTEXT_HANDSHAKE,
+)
 from .kdf import (
     derive_hybrid_shared_secret,
     kem_context,
@@ -58,15 +68,51 @@ def generate_kem_keypair() -> Tuple[bytes, bytes]:
     return public_key, private_key
 
 
-def generate_signing_keypair() -> Tuple[bytes, bytes]:
+def generate_identity() -> Tuple[IdentityPublicKey, IdentityPrivateKey]:
     """
-    Generate a new Dilithium3 key pair.
-    
+    Generate a hybrid identity key pair: one Dilithium3 key and one
+    Ed25519 key (Section 4).
+
     Returns:
         Tuple of (public_key, private_key)
     """
-    public_key, private_key = Dilithium3.keygen()
-    return public_key, private_key
+    mldsa_pub, mldsa_priv = Dilithium3.keygen()
+    ed_priv = Ed25519PrivateKey.generate()
+    return (
+        IdentityPublicKey(mldsa=mldsa_pub, ed25519=ed_priv.public_key().public_bytes_raw()),
+        IdentityPrivateKey(mldsa=mldsa_priv, ed25519=ed_priv.private_bytes_raw()),
+    )
+
+
+def sign(id_priv: IdentityPrivateKey, data: bytes) -> bytes:
+    """
+    Sign data with both keys of a hybrid identity (Section 3.2).
+
+    Sig = Sig_mldsa || Sig_ed25519
+    """
+    return (
+        Dilithium3.sign(id_priv.mldsa, data)
+        + Ed25519PrivateKey.from_private_bytes(id_priv.ed25519).sign(data)
+    )
+
+
+def verify(id_pub: IdentityPublicKey, data: bytes, sig: bytes) -> bool:
+    """
+    Accept a hybrid signature only if both of its halves verify, so a forger
+    has to break Dilithium and Ed25519 (Section 3.2).
+    """
+    if len(sig) != SIGNATURE_SIZE:
+        return False
+    try:
+        # The Ed25519 signature is the last 64 bytes
+        if not Dilithium3.verify(id_pub.mldsa, data, sig[:-64]):
+            return False
+        Ed25519PublicKey.from_public_bytes(id_pub.ed25519).verify(sig[-64:], data)
+        return True
+    except (IndexError, ValueError, InvalidSignature):
+        # dilithium_py raises on a malformed key, cryptography on a
+        # malformed key or an invalid signature
+        return False
 
 
 def initiator_encapsulate(peer_pub: bytes) -> Tuple[bytes, bytes]:
@@ -98,7 +144,7 @@ def responder_decapsulate(our_priv: bytes, ct: bytes) -> bytes:
     return shared_secret
 
 
-def sign_prekeys(id_priv: bytes, kem_pub: bytes, ecdh_pub: bytes) -> bytes:
+def sign_prekeys(id_priv: IdentityPrivateKey, kem_pub: bytes, ecdh_pub: bytes) -> bytes:
     """
     Sign the responder's Kyber and X25519 public keys with its identity key (Section 4.1).
 
@@ -107,22 +153,22 @@ def sign_prekeys(id_priv: bytes, kem_pub: bytes, ecdh_pub: bytes) -> bytes:
     Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
 
     Args:
-        id_priv: Responder's Dilithium private key
+        id_priv: Responder's identity private key
         kem_pub: Responder's Kyber public key
         ecdh_pub: Responder's X25519 public key
 
     Returns:
         Prekey signature
     """
-    return Dilithium3.sign(id_priv, SIG_CONTEXT_PREKEY + kem_pub + ecdh_pub)
+    return sign(id_priv, SIG_CONTEXT_PREKEY + kem_pub + ecdh_pub)
 
 
-def verify_prekeys(id_pub: bytes, kem_pub: bytes, ecdh_pub: bytes, sig: bytes) -> bool:
+def verify_prekeys(id_pub: IdentityPublicKey, kem_pub: bytes, ecdh_pub: bytes, sig: bytes) -> bool:
     """
     Verify the responder's signature over its prekeys (Section 4.1).
 
     Args:
-        id_pub: Responder's Dilithium public key
+        id_pub: Responder's identity public key
         kem_pub: Responder's Kyber public key
         ecdh_pub: Responder's X25519 public key
         sig: Prekey signature
@@ -130,20 +176,16 @@ def verify_prekeys(id_pub: bytes, kem_pub: bytes, ecdh_pub: bytes, sig: bytes) -
     Returns:
         True if the signature is valid
     """
-    try:
-        return Dilithium3.verify(id_pub, SIG_CONTEXT_PREKEY + kem_pub + ecdh_pub, sig)
-    except (IndexError, ValueError):
-        # dilithium_py raises on an empty signature or a malformed key
-        return False
+    return verify(id_pub, SIG_CONTEXT_PREKEY + kem_pub + ecdh_pub, sig)
 
 
 def initiator_handshake(
     peer_kem: bytes,
     peer_ecdh: bytes,
     prekey_sig: bytes,
-    peer_id: bytes,
-    id_priv: bytes,
-    id_pub: bytes,
+    peer_id: IdentityPublicKey,
+    id_priv: IdentityPrivateKey,
+    id_pub: IdentityPublicKey,
 ) -> Tuple[HandshakeMessage, bytes, bytes]:
     """
     Initiator handshake: verify peer's prekeys, hybrid encapsulation to them
@@ -153,9 +195,9 @@ def initiator_handshake(
         peer_kem: Peer's Kyber public key
         peer_ecdh: Peer's X25519 public key
         prekey_sig: Peer's signature over peer_kem and peer_ecdh
-        peer_id: Peer's Dilithium public key
-        id_priv: Our Dilithium private key for signing
-        id_pub: Our Dilithium public key
+        peer_id: Peer's identity public key
+        id_priv: Our identity private key for signing
+        id_pub: Our identity public key
 
     Returns:
         Tuple of (handshake_message, handshake_secret, our_ecdh_private_key)
@@ -183,8 +225,8 @@ def initiator_handshake(
 
     # Sign the transcript hash, which covers both identities,
     # the responder's prekeys and both handshake values
-    th = transcript_hash(id_pub, peer_id, peer_kem, peer_ecdh, ct, ecdh_pub)
-    signature = Dilithium3.sign(id_priv, SIG_CONTEXT_HANDSHAKE + th)
+    th = transcript_hash(id_pub.to_bytes(), peer_id.to_bytes(), peer_kem, peer_ecdh, ct, ecdh_pub)
+    signature = sign(id_priv, SIG_CONTEXT_HANDSHAKE + th)
 
     # Bind the shared secret to the transcript
     ss = derive_handshake_secret(ss_hybrid, th)
@@ -198,8 +240,8 @@ def responder_handshake(
     kem_pub: bytes,
     ecdh_priv: bytes,
     ecdh_pub: bytes,
-    peer_id: bytes,
-    id_pub: bytes,
+    peer_id: IdentityPublicKey,
+    id_pub: IdentityPublicKey,
 ) -> bytes:
     """
     Responder handshake: verify signature and hybrid decapsulation (Section 6.3).
@@ -210,8 +252,8 @@ def responder_handshake(
         kem_pub: Our Kyber public key
         ecdh_priv: Our X25519 private key
         ecdh_pub: Our X25519 public key
-        peer_id: Peer's Dilithium public key for verification
-        id_pub: Our Dilithium public key
+        peer_id: Peer's identity public key for verification
+        id_pub: Our identity public key
 
     Returns:
         Handshake secret
@@ -220,9 +262,11 @@ def responder_handshake(
         InvalidHandshakeSignature: If signature verification fails
     """
     # Verify signature over the transcript hash
-    th = transcript_hash(peer_id, id_pub, kem_pub, ecdh_pub, msg.kyber_ct, msg.ecdh_pub)
+    th = transcript_hash(
+        peer_id.to_bytes(), id_pub.to_bytes(), kem_pub, ecdh_pub, msg.kyber_ct, msg.ecdh_pub
+    )
 
-    if not Dilithium3.verify(peer_id, SIG_CONTEXT_HANDSHAKE + th, msg.sig):
+    if not verify(peer_id, SIG_CONTEXT_HANDSHAKE + th, msg.sig):
         raise InvalidHandshakeSignature("Handshake signature verification failed")
 
     # Decapsulate Kyber

@@ -1,4 +1,4 @@
-module github.com/dryoc/dice52
+module github.com/dryoc/dice52/clients/golang
 
 go 1.25.8
 

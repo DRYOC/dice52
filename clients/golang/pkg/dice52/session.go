@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -64,23 +63,26 @@ func (s *Session) Send(pt []byte) (*Message, error) {
 		return nil, errors.New("epoch exhausted: rekey required")
 	}
 
-	nextCK, mk := CKtoMK(s.CKs, s.Ko, s.Ns, 0)
+	// Section 7.1: no application message before the ordering key is
+	// enhanced, or while a re-enhancement is due (Section 7.2.2). The
+	// commit-reveal also confirms that the peer derived the same keys.
+	if !s.koEnhanced || s.pendingKoReenhance {
+		return nil, errors.New("ko enhancement required before sending")
+	}
+
+	// Section 9: the message key is bound to the sender's role
+	dir, _ := s.roles()
+	nextCK, mk := CKtoMK(s.CKs, s.Ko, s.Ns, dir)
 	s.CKs = nextCK
 
-	// Section 11.1: AD must include version, epoch, message number, direction
-	h := Header{
-		Version:   Version,
-		Epoch:     s.Epoch,
-		MsgNum:    s.Ns,
-		Direction: "send",
-	}
-	ad, _ := json.Marshal(h)
-	ct := Encrypt(mk, s.SessionID, s.Epoch, s.Ns, ad, pt)
+	// Section 10.1: AD covers version, epoch, message number and direction
+	header, _ := json.Marshal(Header{Version: Version, Epoch: s.Epoch, MsgNum: s.Ns})
+	ct := Encrypt(mk, s.SessionID, s.Epoch, s.Ns, AssociatedData(s.Epoch, s.Ns, dir), pt)
 	ZeroBytes(mk) // Zero message key after use
 	s.Ns++
 
 	return &Message{
-		Header: base64.StdEncoding.EncodeToString(ad),
+		Header: base64.StdEncoding.EncodeToString(header),
 		Body:   base64.StdEncoding.EncodeToString(ct),
 	}, nil
 }
@@ -90,14 +92,18 @@ func (s *Session) Receive(m *Message) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	ad, err := base64.StdEncoding.DecodeString(m.Header)
+	header, err := base64.StdEncoding.DecodeString(m.Header)
 	if err != nil {
 		return nil, fmt.Errorf("invalid header encoding: %w", err)
 	}
 
 	var h Header
-	if err := json.Unmarshal(ad, &h); err != nil {
+	if err := json.Unmarshal(header, &h); err != nil {
 		return nil, fmt.Errorf("invalid header format: %w", err)
+	}
+
+	if h.Version != Version {
+		return nil, errors.New("unsupported protocol version")
 	}
 
 	// Section 16: Message numbers must be monotonically increasing
@@ -115,36 +121,49 @@ func (s *Session) Receive(m *Message) ([]byte, error) {
 		return nil, errors.New("epoch mismatch")
 	}
 
-	// Derive MK using message number from header (use dir=0 to match sender)
-	nextCK, mk := CKtoMK(s.CKr, s.Ko, h.MsgNum, 0)
-	s.CKr = nextCK
-
-	// Reconstruct AD with receive direction for decryption
-	recvHeader := Header{
-		Version:   h.Version,
-		Epoch:     h.Epoch,
-		MsgNum:    h.MsgNum,
-		Direction: "send", // Match sender's AD
+	// Section 13: no message number at or beyond the epoch limit. This also
+	// bounds the work an unauthenticated header can cause below.
+	if h.MsgNum >= DefaultMaxMessagesPerEpoch {
+		return nil, errors.New("epoch exhausted: message number beyond the epoch limit")
 	}
-	recvAD, _ := json.Marshal(recvHeader)
 
-	pt, err := Decrypt(mk, s.SessionID, h.Epoch, h.MsgNum, recvAD, ct)
+	// Section 11: derive MK on a copy of the chain, stepping over the numbers
+	// of lost messages. The direction is the peer's role, taken from the
+	// session and not from the message. CKr and Nr are replaced only once
+	// the AEAD has accepted the message.
+	_, dir := s.roles()
+	ck := s.CKr
+	for n := s.Nr; n < h.MsgNum; n++ {
+		var skipped []byte
+		ck, skipped = CKtoMK(ck, s.Ko, n, dir)
+		ZeroBytes(skipped) // Key of a lost message, never used
+	}
+	nextCK, mk := CKtoMK(ck, s.Ko, h.MsgNum, dir)
+
+	pt, err := Decrypt(mk, s.SessionID, h.Epoch, h.MsgNum, AssociatedData(h.Epoch, h.MsgNum, dir), ct)
 	ZeroBytes(mk) // Zero message key after use
 	if err != nil {
 		return nil, fmt.Errorf("decryption failed: %w", err)
 	}
 
+	s.CKr = nextCK
 	s.Nr = h.MsgNum + 1
 	return pt, nil
 }
 
-// applyRatchet performs a PQ ratchet step (Section 12.5)
-func (s *Session) applyRatchet(ss []byte, asInitiator bool) {
+// ratchetKeys derives the keys a ratchet with shared secret ss leads to, and
+// their confirmation tag, without changing the session (Section 12.5)
+func (s *Session) ratchetKeys(ss []byte) (rk, ko, confirm []byte) {
 	// The old Ko keys both derivations, so entropy that entered through Ko
 	// (PSK, commit-reveal contributions) carries into the new RK and Ko.
-	newRK := RatchetRK(s.RK, ss, s.Ko)
-	s.Ko = DeriveKo(newRK, s.Ko)
-	s.RK = newRK
+	rk = RatchetRK(s.RK, ss, s.Ko)
+	ko = DeriveKo(rk, s.Ko)
+	return rk, ko, RatchetConfirm(rk, ko)
+}
+
+// applyRatchet moves the session to the keys of a PQ ratchet step (Section 12.5)
+func (s *Session) applyRatchet(rk, ko []byte, asInitiator bool) {
+	s.RK, s.Ko = rk, ko
 
 	cks, ckr := InitChainKeys(s.RK, s.Ko)
 	if asInitiator {
@@ -159,6 +178,7 @@ func (s *Session) applyRatchet(ss []byte, asInitiator bool) {
 	s.Ns = 0
 	s.Nr = 0
 	s.Epoch++
+	s.ratchetPending = false // An offer made in the previous epoch is void
 
 	// Paranoid mode: Check if Ko re-enhancement is needed (Section 7.2)
 	if s.paranoidConfig.Enabled && s.paranoidConfig.KoReenhanceInterval > 0 {
@@ -185,6 +205,9 @@ func ratchetSignedData(sessionID uint32, epoch uint64, kemPub, ecdhPub []byte) [
 
 // InitiateRatchet starts a hybrid PQ ratchet with Dilithium signature (Section 12.2)
 func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Generate new Kyber key pair
 	pub, priv, err := kyber768.Scheme().GenerateKeyPair()
 	if err != nil {
@@ -207,6 +230,7 @@ func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
 	// signed message cannot be replayed in another session or epoch
 	pubBytes, _ := s.KEMPub.MarshalBinary()
 	sig := sign(s.IDPriv, ratchetSignedData(s.SessionID, s.Epoch, pubBytes, ecdhPub))
+	s.ratchetPending = true
 
 	return &RatchetMessage{
 		PubKey:  pubBytes,
@@ -217,8 +241,11 @@ func (s *Session) InitiateRatchet() (*RatchetMessage, error) {
 
 // RespondRatchet is used to respond to initiator's hybrid ratchet message (Section 12.3)
 func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Verify signature over SessionID || Epoch || KEMPub || ECDHPub
-	if !mode3.Verify(s.PeerID, ratchetSignedData(s.SessionID, s.Epoch, msg.PubKey, msg.ECDHPub), msg.Sig) {
+	if !verify(s.PeerID, ratchetSignedData(s.SessionID, s.Epoch, msg.PubKey, msg.ECDHPub), msg.Sig) {
 		return nil, errors.New("ratchet signature invalid")
 	}
 
@@ -252,12 +279,24 @@ func (s *Session) RespondRatchet(msg *RatchetMessage) (*RatchetMessage, error) {
 	// Derive hybrid shared secret, bound to the public values of the exchange
 	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH, KEMContext(msg.PubKey, msg.ECDHPub, ct, ecdhPub))
 
-	s.applyRatchet(ssHybrid, false) // Responder
-	return &RatchetMessage{CT: ct, ECDHPub: ecdhPub}, nil
+	// The tag over the new keys lets the initiator tell this response from
+	// a forged one before it replaces its own keys
+	rk, ko, confirm := s.ratchetKeys(ssHybrid)
+	s.applyRatchet(rk, ko, false) // Responder
+	return &RatchetMessage{CT: ct, ECDHPub: ecdhPub, Confirm: confirm}, nil
 }
 
 // FinalizeRatchet completes the hybrid ratchet on the initiator side (Section 12.4)
 func (s *Session) FinalizeRatchet(msg *RatchetMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Take a response only while our own ratchet message is unanswered, so
+	// that an unsolicited or replayed one cannot move the session to new keys
+	if !s.ratchetPending {
+		return errors.New("no ratchet in progress")
+	}
+
 	// Decapsulate Kyber ciphertext
 	ssPQ, err := kyber768.Scheme().Decapsulate(s.KEMPriv, msg.CT)
 	if err != nil {
@@ -277,7 +316,16 @@ func (s *Session) FinalizeRatchet(msg *RatchetMessage) error {
 	}
 	ssHybrid := DeriveHybridSharedSecret(ssPQ, ssECDH, KEMContext(pubBytes, s.ECDHPub, msg.CT, msg.ECDHPub))
 
-	s.applyRatchet(ssHybrid, true) // Initiator
+	// Decapsulation accepts any ciphertext, so the shared secret alone proves
+	// nothing. Only the peer, who holds RK and Ko, can produce the tag over
+	// the new keys: check it before anything changes, and leave the ratchet
+	// pending on failure so the genuine response can still arrive.
+	rk, ko, confirm := s.ratchetKeys(ssHybrid)
+	if !constantTimeEqual(confirm, msg.Confirm) {
+		return errors.New("ratchet confirmation invalid")
+	}
+
+	s.applyRatchet(rk, ko, true) // Initiator
 	return nil
 }
 

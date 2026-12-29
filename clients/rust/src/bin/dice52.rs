@@ -1,7 +1,7 @@
 //! Dice52 Demo - Quantum-safe ratchet protocol demonstration with hybrid KEM
 
 use dice52::{
-    derive_initial_keys, generate_kem_keypair, generate_signing_keypair, generate_x25519_keypair,
+    derive_initial_keys, generate_identity, generate_kem_keypair, generate_x25519_keypair,
     init_chain_keys, initiator_handshake, rand_bytes, responder_handshake, sign_prekeys, Session,
     PSK_LEN,
 };
@@ -19,10 +19,10 @@ fn main() {
     let (ecdh_pub_a, ecdh_priv_a) = generate_x25519_keypair();
     let (ecdh_pub_b, ecdh_priv_b) = generate_x25519_keypair();
 
-    // Generate Dilithium identity key pairs
-    println!("Generating Dilithium3 identity keys...");
-    let (id_pub_a, id_priv_a) = generate_signing_keypair();
-    let (id_pub_b, id_priv_b) = generate_signing_keypair();
+    // Generate hybrid identity keys: a signature needs both halves to verify
+    println!("Generating hybrid identity keys (Dilithium3 + Ed25519)...");
+    let (id_pub_a, id_priv_a) = generate_identity();
+    let (id_pub_b, id_priv_b) = generate_identity();
 
     // Section 4.1: Bob signs his prekeys with his identity key
     println!("\nBob signing his prekeys...");
@@ -109,7 +109,8 @@ fn main() {
     );
 
     // Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
-    // its own direction key, so neither party can choose Ko alone.
+    // its own direction key, so neither party can choose Ko alone. It must
+    // complete before the first message: send refuses until it has.
     println!("\n--- Ko Enhancement ---");
     let alice_commit = alice.ko_start_enhancement().expect("Ko enhancement failed");
     let bob_commit = bob.ko_start_enhancement().expect("Ko enhancement failed");
@@ -184,6 +185,10 @@ fn main() {
     println!(
         "  Kyber ciphertext size: {} bytes",
         response.ct.as_ref().unwrap().len()
+    );
+    println!(
+        "  Key confirmation tag size: {} bytes",
+        response.confirm.as_ref().unwrap().len()
     );
 
     println!("Alice finalizing hybrid ratchet...");

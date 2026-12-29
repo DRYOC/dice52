@@ -4,11 +4,13 @@
 
 > ⚠️ **EXPERIMENTAL PROTOCOL** — Dice52-PQ is an experimental research protocol. It has not been audited, formally verified, or standardized. Do not use in production systems without independent security review.
 
-Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. It is a key agreement protocol that uses **hybrid KEM** (ML-KEM/Kyber + X25519), ML-DSA (Dilithium) signatures to achieve quantum-resistant authenticated key exchange with classical security as a defense-in-depth.
+Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. It is a key agreement protocol that uses a **hybrid KEM** (ML-KEM/Kyber + X25519) and **hybrid signatures** (ML-DSA/Dilithium + Ed25519) to achieve quantum-resistant authenticated key exchange with classical security as a defense-in-depth.
 
 **Goal:** A post-quantum, authenticated, forward-secret, per-message-key encryption protocol that preserves Dice52's Ko ordering concept.
 
 **Hybrid KEM:** The shared secret remains secure provided at least one of the component KEMs (Kyber or X25519) remains secure. This follows the industry-standard approach used in TLS 1.3 hybrids, Signal PQ experiments, and OpenSSH PQ mode.
+
+**Hybrid signatures:** A signature is accepted only if its ML-DSA half and its Ed25519 half both verify, so authentication holds provided at least one of the two signature schemes remains unforgeable.
 
 **Pre-shared key:** An optional 32-byte pre-shared key seeds the ordering key Ko, which keys every later derivation. With it, a session stays secret even if the hybrid KEM is broken, because that protection rests on no public-key assumption.
 
@@ -26,7 +28,7 @@ Dice52 explores **entropy-robust post-quantum ratcheting** for secure channels. 
 
 | Aspect | Status |
 |--------|--------|
-| Specification | Draft v2 — subject to breaking changes |
+| Specification | Draft v3 — subject to breaking changes |
 | Implementation | Reference quality — not production-hardened |
 | Security Audit | **None** — awaiting independent review |
 | Formal Analysis | **None** — symbolic/computational proofs pending |
@@ -68,16 +70,17 @@ Dice52 is explicitly **NOT**:
  - **Pre-shared key**: Optional symmetric secret that seeds Ko, so secrecy does not rest on the KEM alone
  - **Identity binding**: Session keys are bound to both identity keys and to the responder's signed prekeys
  - **Ko Enhancement**: Fresh randomness from both parties; neither party can choose Ko alone
+ - **Injection resistance**: A forged message or ratchet response is rejected and changes no session state
 
 
 ### Foundation:
 Replace | With
 ---------|---------
 X25519 only | **Hybrid KEM** (ML-KEM/Kyber + X25519)
-Ed25519 | ML-DSA (Dilithium)
-DH ratchet | Hybrid KEM ratchet
+Ed25519 only | **Hybrid signature** (ML-DSA/Dilithium + Ed25519)
+DH ratchet | Hybrid KEM ratchet, confirmed by a key confirmation tag
 
-The hybrid KEM ensures security even if either Kyber or X25519 is broken individually.
+The hybrid KEM ensures security even if either Kyber or X25519 is broken individually. The hybrid signature does the same for authentication: forging one takes a break of both ML-DSA and Ed25519.
 
 ### Dice52-PQ Ratchet RFC Specification:
 
@@ -116,6 +119,8 @@ The Ko Enhancement Phase (Section 7.1 of the RFC) mixes fresh randomness from bo
 | Key agreement unconfirmed | Both parties prove they derived the same keys |
 
 The enhancement does not by itself protect against a break of the KEM: the contributions travel under keys derived from `RK` and `Ko`. That protection comes from the PSK.
+
+The enhancement must complete before the first message. Sending returns an error until it has, so no message goes to a peer that could not derive the session keys.
 
 ### Protocol Flow
 
@@ -224,8 +229,10 @@ if alice.needs_ko_reenhancement() {
 ### Installation
 
 ```bash
-go get github.com/dryoc/dice52
+go get github.com/dryoc/dice52/clients/golang
 ```
+
+The Go module lives in `clients/golang`, so that directory is part of its path.
 
 ### Usage
 
@@ -241,13 +248,11 @@ import "github.com/dryoc/dice52/clients/golang/pkg/dice52"
 package main
 
 import (
-	"crypto/rand"
 	"fmt"
 
 	"github.com/dryoc/dice52/clients/golang/pkg/dice52"
 
 	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
 )
 
 func main() {
@@ -264,9 +269,9 @@ func main() {
 	ecdhPubA, ecdhPrivA, _ := dice52.GenerateX25519Keypair()
 	ecdhPubB, ecdhPrivB, _ := dice52.GenerateX25519Keypair()
 
-	// Generate Dilithium identity key pairs
-	idPubA, idPrivA, _ := mode3.GenerateKey(rand.Reader)
-	idPubB, idPrivB, _ := mode3.GenerateKey(rand.Reader)
+	// Generate hybrid identity key pairs (Dilithium + Ed25519)
+	idPubA, idPrivA, _ := dice52.GenerateIdentity()
+	idPubB, idPrivB, _ := dice52.GenerateIdentity()
 
 	// Bob signs his prekeys with his identity key
 	prekeySig, _ := dice52.SignPrekeys(idPrivB, kemPubB, ecdhPubB)
@@ -325,7 +330,7 @@ func main() {
 	}
 
 	// Ko Enhancement: mix fresh randomness from both parties into Ko.
-	// Neither party can choose Ko alone.
+	// Neither party can choose Ko alone. Send refuses until this completes.
 	alice.SetInitiator(true)
 	bob.SetInitiator(false)
 	
@@ -393,7 +398,7 @@ dice52 = "0.1"
 ```rust
 use dice52::{
     Session, derive_initial_keys, init_chain_keys,
-    generate_kem_keypair, generate_signing_keypair, generate_x25519_keypair,
+    generate_identity, generate_kem_keypair, generate_x25519_keypair,
     initiator_handshake, responder_handshake, sign_prekeys, rand_bytes, PSK_LEN,
 };
 
@@ -406,9 +411,9 @@ fn main() {
     let (ecdh_pub_a, ecdh_priv_a) = generate_x25519_keypair();
     let (ecdh_pub_b, ecdh_priv_b) = generate_x25519_keypair();
 
-    // Generate Dilithium identity key pairs
-    let (id_pub_a, id_priv_a) = generate_signing_keypair();
-    let (id_pub_b, id_priv_b) = generate_signing_keypair();
+    // Generate hybrid identity key pairs (Dilithium + Ed25519)
+    let (id_pub_a, id_priv_a) = generate_identity();
+    let (id_pub_b, id_priv_b) = generate_identity();
 
     // Bob signs his prekeys with his identity key
     let prekey_sig = sign_prekeys(&id_priv_b, &kem_pub_b, &ecdh_pub_b);
@@ -485,7 +490,7 @@ fn main() {
     );
 
     // Ko Enhancement: mix fresh randomness from both parties into Ko.
-    // Neither party can choose Ko alone.
+    // Neither party can choose Ko alone. send refuses until this completes.
     
     // Phase 1: Exchange commitments
     let alice_commit = alice.ko_start_enhancement().unwrap();

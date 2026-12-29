@@ -1,6 +1,7 @@
 package dice52
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"sync"
 
@@ -9,7 +10,7 @@ import (
 )
 
 const (
-	Version = 2
+	Version = 3
 
 	// Protocol-specified info strings (Section 7, 8, 9)
 	RKInfo  = "Dice52-RK"
@@ -19,7 +20,8 @@ const (
 	MKInfo  = "Dice52-MK"
 
 	// Ratchet info (Section 12)
-	RKRatchetInfo = "Dice52-RK-Ratchet"
+	RKRatchetInfo      = "Dice52-RK-Ratchet"
+	RatchetConfirmInfo = "Dice52-Ratchet-Confirm"
 
 	// Hybrid KEM info strings (Section 3.1, 3.4)
 	HybridSSInfo   = "Dice52-Hybrid-SS"
@@ -45,10 +47,15 @@ const (
 	SigContextHandshake = SigContext + "/handshake"
 	SigContextRatchet   = SigContext + "/ratchet"
 
-	// Role bytes that separate the two directions of the Ko
-	// commit-reveal exchange (Section 7.1)
+	// Role bytes: who a party was in the handshake. They separate the two
+	// directions of the Ko commit-reveal exchange (Section 7.1) and of the
+	// application messages (Section 9).
 	RoleInitiator byte = 0x01
 	RoleResponder byte = 0x02
+
+	// Sizes of the hybrid identity key and signature (Section 3.2)
+	IdentityPublicKeySize = mode3.PublicKeySize + ed25519.PublicKeySize
+	SignatureSize         = mode3.SignatureSize + ed25519.SignatureSize
 
 	KeyLen = 32
 
@@ -120,10 +127,10 @@ type Session struct {
 	// Peer's X25519 public key
 	PeerECDHPub []byte
 
-	// 🔐 Identity keys (Dilithium)
-	IDPriv *mode3.PrivateKey
-	IDPub  *mode3.PublicKey
-	PeerID *mode3.PublicKey
+	// 🔐 Identity keys (hybrid: Dilithium + Ed25519)
+	IDPriv *IdentityPrivateKey
+	IDPub  *IdentityPublicKey
+	PeerID *IdentityPublicKey
 
 	SessionID uint32
 
@@ -131,6 +138,9 @@ type Session struct {
 	koEnhancement *KoEnhancementState
 	koEnhanced    bool
 	isInitiator   bool
+
+	// A ratchet message was sent and its response is awaited (Section 12.4)
+	ratchetPending bool
 
 	// Paranoid mode (Section 7.2)
 	paranoidConfig      ParanoidConfig
@@ -203,12 +213,31 @@ type RatchetMessage struct {
 	ECDHPub []byte // X25519 public key (32 bytes)
 	Sig     []byte // Signature over SessionID || Epoch || PubKey || ECDHPub
 	CT      []byte // Kyber ciphertext (for responder)
+	Confirm []byte // Key confirmation tag over the new keys (for responder)
 }
 
-// Header includes all AD fields required by Section 11.1
+// Header carries the public fields of a message. The associated data is
+// built from them and from the sender's role (Section 10.1).
 type Header struct {
-	Version   uint8  `json:"v"`
-	Epoch     uint64 `json:"e"`
-	MsgNum    uint64 `json:"n"`
-	Direction string `json:"d"` // "send" or "receive"
+	Version uint8  `json:"v"`
+	Epoch   uint64 `json:"e"`
+	MsgNum  uint64 `json:"n"`
+}
+
+// IdentityPublicKey is a party's long-term hybrid verification key (Section 4)
+type IdentityPublicKey struct {
+	MLDSA   *mode3.PublicKey
+	Ed25519 ed25519.PublicKey
+}
+
+// IdentityPrivateKey is a party's long-term hybrid signing key (Section 4)
+type IdentityPrivateKey struct {
+	MLDSA   *mode3.PrivateKey
+	Ed25519 ed25519.PrivateKey
+}
+
+// Bytes returns the encoding that is hashed into the handshake transcript:
+// IK = MLDSA_pub || Ed25519_pub (Section 3.2)
+func (k *IdentityPublicKey) Bytes() []byte {
+	return concat(k.MLDSA.Bytes(), k.Ed25519)
 }

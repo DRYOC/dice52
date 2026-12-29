@@ -132,7 +132,24 @@ func RatchetRK(oldRK, ss, ko []byte) (newRK []byte) {
 	return hkdfExpandWithSalt(concat(oldRK, ss), ko, []byte(RKRatchetInfo))
 }
 
-// CKtoMK derives the next chain key and a direction-bound message key (Section 9)
+// RatchetConfirm derives the tag that proves the responder of a ratchet holds
+// the new keys (Section 12.5). The initiator checks it before it replaces its
+// own keys, so a response from anyone else changes nothing.
+// Confirm = HKDF(IKM = RK', salt = Ko', "Dice52-Ratchet-Confirm")
+func RatchetConfirm(newRK, newKo []byte) []byte {
+	return hkdfExpandWithSalt(newRK, newKo, []byte(RatchetConfirmInfo))
+}
+
+// AssociatedData encodes the AEAD associated data of a message (Section 10.1):
+// Version || Epoch || MessageNumber || dir
+// dir is the role byte of the sender. A receiver passes its peer's role and
+// never takes it from the message.
+func AssociatedData(epoch, n uint64, dir byte) []byte {
+	return concat([]byte{Version}, be64(epoch), be64(n), []byte{dir})
+}
+
+// CKtoMK derives the next chain key and a direction-bound message key (Section 9).
+// dir is the role byte of the sender.
 // CK_next || MK = HKDF(IKM = CK, salt = Ko, "Dice52-MK" || dir || n)
 func CKtoMK(ck, ko []byte, n uint64, dir byte) (nextCK, mk []byte) {
 	info := concat([]byte(MKInfo), []byte{dir}, be64(n))

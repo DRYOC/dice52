@@ -4,7 +4,6 @@ import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.crystals.kyber.*;
 
 import java.nio.charset.StandardCharsets;
@@ -41,15 +40,15 @@ public class Demo {
         X25519PublicKeyParameters ecdhPubB = (X25519PublicKeyParameters) ecdhKeysB.getPublic();
         X25519PrivateKeyParameters ecdhPrivB = (X25519PrivateKeyParameters) ecdhKeysB.getPrivate();
 
-        // Generate Dilithium identity key pairs
-        System.out.println("Generating Dilithium3 identity keys...");
-        AsymmetricCipherKeyPair idKeysA = Handshake.generateSigningKeypair();
-        DilithiumPublicKeyParameters idPubA = (DilithiumPublicKeyParameters) idKeysA.getPublic();
-        DilithiumPrivateKeyParameters idPrivA = (DilithiumPrivateKeyParameters) idKeysA.getPrivate();
+        // Generate hybrid identity keys: a signature needs both halves to verify
+        System.out.println("Generating hybrid identity keys (Dilithium3 + Ed25519)...");
+        AsymmetricCipherKeyPair idKeysA = Handshake.generateIdentity();
+        Types.IdentityPublicKey idPubA = (Types.IdentityPublicKey) idKeysA.getPublic();
+        Types.IdentityPrivateKey idPrivA = (Types.IdentityPrivateKey) idKeysA.getPrivate();
 
-        AsymmetricCipherKeyPair idKeysB = Handshake.generateSigningKeypair();
-        DilithiumPublicKeyParameters idPubB = (DilithiumPublicKeyParameters) idKeysB.getPublic();
-        DilithiumPrivateKeyParameters idPrivB = (DilithiumPrivateKeyParameters) idKeysB.getPrivate();
+        AsymmetricCipherKeyPair idKeysB = Handshake.generateIdentity();
+        Types.IdentityPublicKey idPubB = (Types.IdentityPublicKey) idKeysB.getPublic();
+        Types.IdentityPrivateKey idPrivB = (Types.IdentityPrivateKey) idKeysB.getPrivate();
 
         // Section 4.1: Bob signs his prekeys with his identity key
         System.out.println("\nBob signing his prekeys...");
@@ -133,7 +132,8 @@ public class Demo {
         );
 
         // Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
-        // its own direction key, so neither party can choose Ko alone.
+        // its own direction key, so neither party can choose Ko alone. It must
+        // complete before the first message: send refuses until it has.
         System.out.println("\n--- Ko Enhancement ---");
         Types.KoCommitMessage aliceCommit = alice.koStartEnhancement();
         Types.KoCommitMessage bobCommit = bob.koStartEnhancement();
@@ -186,6 +186,7 @@ public class Demo {
         System.out.println("Bob responding to hybrid ratchet...");
         Types.RatchetMessage response = bob.respondRatchet(ratchetMsg);
         System.out.println("  Kyber ciphertext size: " + response.ct.length + " bytes");
+        System.out.println("  Key confirmation tag size: " + response.confirm.length + " bytes");
 
         System.out.println("Alice finalizing hybrid ratchet...");
         alice.finalizeRatchet(response);

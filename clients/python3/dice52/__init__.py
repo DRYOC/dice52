@@ -2,11 +2,11 @@
 Dice52-PQ: Post-Quantum Ratcheting Protocol
 
 A quantum-safe ratchet protocol using hybrid KEM (ML-KEM + X25519) for key
-encapsulation and ML-DSA (Dilithium) for signatures.
+encapsulation and hybrid signatures (ML-DSA + Ed25519).
 
 Features:
 - Hybrid KEM: Combines Kyber768 (post-quantum) with X25519 (classical)
-- Post-quantum signatures using Dilithium3
+- Hybrid signatures: Combines Dilithium3 (post-quantum) with Ed25519 (classical)
 - Forward secrecy via ratcheting
 - Per-message fresh keys
 - ChaCha20-Poly1305 AEAD encryption
@@ -26,6 +26,7 @@ from .types import (
     CKR_INFO,
     MK_INFO,
     RK_RATCHET_INFO,
+    RATCHET_CONFIRM_INFO,
     HYBRID_SS_INFO,
     KEM_CONTEXT_INFO,
     TRANSCRIPT_INFO,
@@ -42,11 +43,15 @@ from .types import (
     SIG_CONTEXT_RATCHET,
     ROLE_INITIATOR,
     ROLE_RESPONDER,
+    IDENTITY_PUBLIC_KEY_SIZE,
+    SIGNATURE_SIZE,
     ParanoidConfig,
     HandshakeMessage,
     Message,
     RatchetMessage,
     Header,
+    IdentityPublicKey,
+    IdentityPrivateKey,
     KoCommitMessage,
     KoRevealMessage,
 )
@@ -55,6 +60,8 @@ from .kdf import (
     derive_initial_keys,
     init_chain_keys,
     ratchet_rk,
+    ratchet_confirm,
+    associated_data,
     ck_to_mk,
     derive_ko,
     derive_ko_commit_key,
@@ -69,7 +76,7 @@ from .kdf import (
 )
 from .handshake import (
     generate_kem_keypair,
-    generate_signing_keypair,
+    generate_identity,
     generate_x25519_keypair,
     initiator_encapsulate,
     responder_decapsulate,
@@ -84,7 +91,7 @@ from .handshake import (
 from .session import Session
 from .error import Dice52Error
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     # Constants
     "VERSION",
@@ -97,6 +104,7 @@ __all__ = [
     "CKR_INFO",
     "MK_INFO",
     "RK_RATCHET_INFO",
+    "RATCHET_CONFIRM_INFO",
     "HYBRID_SS_INFO",
     "KEM_CONTEXT_INFO",
     "TRANSCRIPT_INFO",
@@ -113,12 +121,16 @@ __all__ = [
     "SIG_CONTEXT_RATCHET",
     "ROLE_INITIATOR",
     "ROLE_RESPONDER",
+    "IDENTITY_PUBLIC_KEY_SIZE",
+    "SIGNATURE_SIZE",
     # Types
     "ParanoidConfig",
     "HandshakeMessage",
     "Message",
     "RatchetMessage",
     "Header",
+    "IdentityPublicKey",
+    "IdentityPrivateKey",
     "KoCommitMessage",
     "KoRevealMessage",
     # Crypto
@@ -130,6 +142,8 @@ __all__ = [
     "derive_initial_keys",
     "init_chain_keys",
     "ratchet_rk",
+    "ratchet_confirm",
+    "associated_data",
     "ck_to_mk",
     "derive_ko",
     "derive_ko_commit_key",
@@ -143,7 +157,7 @@ __all__ = [
     "derive_handshake_secret",
     # Handshake
     "generate_kem_keypair",
-    "generate_signing_keypair",
+    "generate_identity",
     "generate_x25519_keypair",
     "initiator_encapsulate",
     "responder_decapsulate",

@@ -4,7 +4,6 @@ import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.crystals.kyber.*;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -12,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.security.Security;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HexFormat;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -34,8 +34,8 @@ class SessionTest {
         final KyberPrivateKeyParameters kemPriv;
         final X25519PublicKeyParameters ecdhPub;
         final X25519PrivateKeyParameters ecdhPriv;
-        final DilithiumPublicKeyParameters idPub;
-        final DilithiumPrivateKeyParameters idPriv;
+        final Types.IdentityPublicKey idPub;
+        final Types.IdentityPrivateKey idPriv;
 
         Party() {
             AsymmetricCipherKeyPair kemKeys = Handshake.generateKemKeypair();
@@ -46,9 +46,9 @@ class SessionTest {
             ecdhPub = (X25519PublicKeyParameters) ecdhKeys.getPublic();
             ecdhPriv = (X25519PrivateKeyParameters) ecdhKeys.getPrivate();
 
-            AsymmetricCipherKeyPair idKeys = Handshake.generateSigningKeypair();
-            idPub = (DilithiumPublicKeyParameters) idKeys.getPublic();
-            idPriv = (DilithiumPrivateKeyParameters) idKeys.getPrivate();
+            AsymmetricCipherKeyPair idKeys = Handshake.generateIdentity();
+            idPub = (Types.IdentityPublicKey) idKeys.getPublic();
+            idPriv = (Types.IdentityPrivateKey) idKeys.getPrivate();
         }
     }
 
@@ -142,6 +142,7 @@ class SessionTest {
     @Test
     void testSendReceive() throws Exception {
         Session[] sessions = createTestSessions();
+        runKoEnhancement(sessions[0], sessions[1]);
 
         exchange(sessions[0], sessions[1], "Quantum-safe hello!");
     }
@@ -149,10 +150,54 @@ class SessionTest {
     @Test
     void testMultipleMessages() throws Exception {
         Session[] sessions = createTestSessions();
+        runKoEnhancement(sessions[0], sessions[1]);
 
         for (int i = 0; i < 5; i++) {
             exchange(sessions[0], sessions[1], "Message " + i);
         }
+    }
+
+    /**
+     * A message that fails authentication must leave the receiver as it was
+     * (Section 11). Before, one forged message replaced the receiving chain key
+     * and every later genuine message failed.
+     */
+    @Test
+    void testForgedMessageLeavesSessionIntact() throws Exception {
+        Session[] sessions = createTestSessions();
+        Session alice = sessions[0], bob = sessions[1];
+        runKoEnhancement(alice, bob);
+        exchange(alice, bob, "before the forgery");
+
+        long limit = Constants.DEFAULT_MAX_MESSAGES_PER_EPOCH;
+        for (long n : new long[] { 1, 7, limit - 1, limit }) {
+            Types.Header header = new Types.Header(Constants.VERSION, 0, n);
+            Types.Message forged = new Types.Message(
+                    Base64.getEncoder().encodeToString(header.toJson()),
+                    Base64.getEncoder().encodeToString(Crypto.randBytes(32)));
+            assertThrows(Dice52Exception.class, () -> bob.receive(forged),
+                    "forged message number " + n + " accepted");
+        }
+
+        exchange(alice, bob, "after the forgery");
+    }
+
+    /**
+     * Lost messages are stepped over and late ones are rejected (Sections 11, 14).
+     */
+    @Test
+    void testReceiveSkipsLostMessages() throws Exception {
+        Session[] sessions = createTestSessions();
+        Session alice = sessions[0], bob = sessions[1];
+        runKoEnhancement(alice, bob);
+
+        Types.Message lost = alice.send("lost".getBytes(StandardCharsets.UTF_8));
+        alice.send("also lost".getBytes(StandardCharsets.UTF_8));
+        exchange(alice, bob, "arrives");
+
+        assertThrows(Dice52Exception.class, () -> bob.receive(lost),
+                "a message older than one already received must be rejected");
+        exchange(alice, bob, "next");
     }
 
     @Test
@@ -211,10 +256,8 @@ class SessionTest {
         // Eve signs the same handshake values as herself
         byte[] th = Kdf.transcriptHash(eve.idPub.getEncoded(), bob.idPub.getEncoded(), bob.kemPub.getEncoded(),
                 bob.ecdhPub.getEncoded(), msg.kyberCt, msg.ecdhPub);
-        DilithiumSigner signer = new DilithiumSigner();
-        signer.init(true, eve.idPriv);
         Types.HandshakeMessage forged = new Types.HandshakeMessage(msg.kyberCt, msg.ecdhPub,
-                signer.generateSignature(Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th)));
+                Handshake.sign(eve.idPriv, Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th)));
 
         // Bob accepts it as a handshake from Eve, but derives a different secret
         byte[] ssBob = Handshake.responderHandshake(
@@ -275,13 +318,70 @@ class SessionTest {
         exchange(alice, bob, "still protected after a ratchet");
     }
 
+    // The commit-reveal runs under keys derived from Ko, so two parties that hold
+    // different PSKs cannot complete it, and neither sends a message.
     @Test
     void testSessionWithMismatchedPsk() throws Exception {
         Session[] sessions = createTestSessions(
                 Crypto.randBytes(Constants.PSK_LEN), Crypto.randBytes(Constants.PSK_LEN));
+        Session alice = sessions[0], bob = sessions[1];
 
-        Types.Message msg = sessions[0].send("hello".getBytes(StandardCharsets.UTF_8));
-        assertThrows(Dice52Exception.DecryptionFailed.class, () -> sessions[1].receive(msg));
+        Types.KoCommitMessage aliceCommit = alice.koStartEnhancement();
+        Types.KoCommitMessage bobCommit = bob.koStartEnhancement();
+        assertThrows(Dice52Exception.KoEnhancementError.class, () -> alice.koProcessCommit(bobCommit),
+                "alice accepted a commit made under another PSK");
+        assertThrows(Dice52Exception.KoEnhancementError.class, () -> bob.koProcessCommit(aliceCommit),
+                "bob accepted a commit made under another PSK");
+        assertThrows(Dice52Exception.KoEnhancementError.class,
+                () -> alice.send("hello".getBytes(StandardCharsets.UTF_8)),
+                "send must be refused while Ko enhancement has not completed");
+    }
+
+    // Section 7.1: no application message before the ordering key is enhanced
+    @Test
+    void testSendRequiresKoEnhancement() throws Exception {
+        Session[] sessions = createTestSessions();
+        Session alice = sessions[0], bob = sessions[1];
+
+        assertThrows(Dice52Exception.KoEnhancementError.class,
+                () -> alice.send("too early".getBytes(StandardCharsets.UTF_8)),
+                "send must be refused before Ko enhancement");
+        runKoEnhancement(alice, bob);
+        exchange(alice, bob, "after enhancement");
+        exchange(bob, alice, "and back");
+    }
+
+    // A hybrid signature verifies only if both halves do (Section 3.2), so
+    // holding one of a party's two signing keys is not enough to sign as it.
+    @Test
+    void testHybridSignatureNeedsBothHalves() {
+        Party victim = new Party();
+        Party forger = new Party();
+        byte[] data = "signed data".getBytes(StandardCharsets.UTF_8);
+
+        byte[] sig = Handshake.sign(victim.idPriv, data);
+        assertEquals(Constants.SIGNATURE_SIZE, sig.length);
+        assertEquals(Constants.IDENTITY_PUBLIC_KEY_SIZE, victim.idPub.getEncoded().length);
+        assertTrue(Handshake.verify(victim.idPub, data, sig), "a genuine signature must verify");
+        assertFalse(Handshake.verify(victim.idPub, "other data".getBytes(StandardCharsets.UTF_8), sig),
+                "signature verified over other data");
+
+        Types.IdentityPrivateKey ed25519Half = new Types.IdentityPrivateKey(
+                forger.idPriv.mldsa, victim.idPriv.ed25519);
+        assertFalse(Handshake.verify(victim.idPub, data, Handshake.sign(ed25519Half, data)),
+                "the victim's Ed25519 key alone was enough to sign as the victim");
+        Types.IdentityPrivateKey mldsaHalf = new Types.IdentityPrivateKey(
+                victim.idPriv.mldsa, forger.idPriv.ed25519);
+        assertFalse(Handshake.verify(victim.idPub, data, Handshake.sign(mldsaHalf, data)),
+                "the victim's Dilithium key alone was enough to sign as the victim");
+
+        for (int i : new int[] { 0, Constants.SIGNATURE_SIZE - 1 }) {
+            byte[] bad = sig.clone();
+            bad[i] ^= 0x01;
+            assertFalse(Handshake.verify(victim.idPub, data, bad), "signature verified with byte " + i + " altered");
+        }
+        assertFalse(Handshake.verify(victim.idPub, data, Arrays.copyOf(sig, sig.length - 1)),
+                "a truncated signature verified");
     }
 
     // With a PSK, knowing the handshake secret is not enough to derive the keys:
@@ -296,6 +396,7 @@ class SessionTest {
         Session alice = newSession(a, b, ss[0], psk, true);
         Session bob = newSession(b, a, ss[1], psk, false);
         Session attacker = newSession(b, a, ss[1], null, false);
+        runKoEnhancement(alice, bob);
 
         byte[] plaintext = "secret".getBytes(StandardCharsets.UTF_8);
         Types.Message msg = alice.send(plaintext);
@@ -324,6 +425,54 @@ class SessionTest {
 
         exchange(alice, bob, "after ratchet");
         exchange(bob, alice, "and back");
+    }
+
+    /**
+     * A ratchet response is taken only while a ratchet message of our own is
+     * unanswered, only with a valid key confirmation tag, and only once
+     * (Section 12.4).
+     */
+    @Test
+    void testRatchetResponseIsAuthenticated() throws Exception {
+        Session[] sessions = createTestSessions();
+        Session alice = sessions[0], bob = sessions[1];
+        runKoEnhancement(alice, bob);
+
+        Types.RatchetMessage unsolicited = new Types.RatchetMessage(
+                null, Crypto.randBytes(32), null, Crypto.randBytes(1088), Crypto.randBytes(Constants.KEY_LEN));
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(unsolicited),
+                "a ratchet response was accepted with no ratchet in progress");
+
+        Types.RatchetMessage init = alice.initiateRatchet();
+
+        // While the ratchet is in progress, a response is taken only with the
+        // tag over the new keys, which needs the session's RK and Ko
+        Types.RatchetMessage forged = new Types.RatchetMessage(
+                null, Crypto.randBytes(32), null, Crypto.randBytes(1088), Crypto.randBytes(Constants.KEY_LEN));
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(forged),
+                "a forged response to a ratchet in progress was accepted");
+
+        Types.RatchetMessage response = bob.respondRatchet(init);
+        Types.RatchetMessage badTag = new Types.RatchetMessage(
+                null, response.ecdhPub, null, response.ct, Crypto.randBytes(Constants.KEY_LEN));
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(badTag),
+                "a response with an altered confirmation tag was accepted");
+        Types.RatchetMessage badEcdh = new Types.RatchetMessage(
+                null, Crypto.randBytes(32), null, response.ct, response.confirm);
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(badEcdh),
+                "a response with an altered X25519 key was accepted");
+        Types.RatchetMessage noTag = new Types.RatchetMessage(null, response.ecdhPub, null, response.ct, null);
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(noTag),
+                "a response with no confirmation tag was accepted");
+
+        // The rejected responses changed nothing: the genuine one still completes
+        alice.finalizeRatchet(response);
+        assertThrows(Dice52Exception.class, () -> alice.finalizeRatchet(response),
+                "a replayed ratchet response was accepted");
+
+        assertEquals(1, alice.getEpoch());
+        assertEquals(1, bob.getEpoch());
+        exchange(alice, bob, "still in step");
     }
 
     @Test
@@ -414,6 +563,9 @@ class SessionTest {
 
         assertTrue(alice.needsKoReenhancement());
         assertTrue(bob.needsKoReenhancement());
+        assertThrows(Dice52Exception.KoEnhancementError.class,
+                () -> alice.send("too early".getBytes(StandardCharsets.UTF_8)),
+                "send must be refused while a Ko re-enhancement is due");
 
         Types.KoCommitMessage aliceCommit = alice.koStartReenhancement();
         Types.KoCommitMessage bobCommit = bob.koStartReenhancement();
@@ -454,6 +606,7 @@ class SessionTest {
 
         // The exported value seeds Ko of the next session
         Session[] next = createTestSessions(pskAlice, pskBob);
+        runKoEnhancement(next[0], next[1]);
         exchange(next[0], next[1], "resumed");
     }
 
@@ -468,11 +621,12 @@ class SessionTest {
         byte[] ssPq = fill(0x01, 32), ssEcdh = fill(0x02, 32);
         byte[] kemPub = fill(0x03, 1184), ecdhPubR = fill(0x04, 32);
         byte[] kyberCt = fill(0x05, 1088), ecdhPubI = fill(0x06, 32);
-        byte[] idI = fill(0x07, 1952), idR = fill(0x08, 1952);
+        byte[] idI = fill(0x07, Constants.IDENTITY_PUBLIC_KEY_SIZE);
+        byte[] idR = fill(0x08, Constants.IDENTITY_PUBLIC_KEY_SIZE);
         byte[] psk = fill(0x09, 32), rI = fill(0x0a, 32), rR = fill(0x0b, 32), ssRatchet = fill(0x0c, 32);
         int sessionId = 0x01020304;
         long epoch = 0, n = 5;
-        byte dir = 0;
+        byte dir = Constants.ROLE_INITIATOR;
 
         byte[] kc = Kdf.kemContext(kemPub, ecdhPubR, kyberCt, ecdhPubI);
         check("kem_context", kc, "ebf6908a757a552d616be2e7a33dd685e37d347bc733b73c45c3b893943a854e");
@@ -481,44 +635,48 @@ class SessionTest {
         check("ss_hybrid", ssHybrid, "2f91202633235a49ca23eb2573ddd53daaf53cab6e619d5a7696841a2466d5ad");
 
         byte[] th = Kdf.transcriptHash(idI, idR, kemPub, ecdhPubR, kyberCt, ecdhPubI);
-        check("transcript_hash", th, "7d2375c84fe7e2dc16e72cc3bd2e8700ea54068fad44f93644c0cfecd6cb5a62");
+        check("transcript_hash", th, "dc19854570d443d4640e113e9f6d82162f0d8e2a91ab9e73398b9f79346d047b");
 
         byte[] ss0 = Kdf.deriveHandshakeSecret(ssHybrid, th);
-        check("ss0", ss0, "8637c9c8e62e38ae3a5921ed7531c0d6d636dd3adb34ee6e3185874f2dd595e5");
+        check("ss0", ss0, "276fde9578d5fc682ad0d2a718a9d9de31df8ac49cadc35c633037ce4916328f");
 
         byte[][] noPsk = Kdf.deriveInitialKeys(ss0, null);
         byte[] rk = noPsk[0];
-        check("rk", rk, "9d9ba28038cf316f43d98b1e1ca2efb2deb92f154dd6fc96b5470a7155070280");
-        check("ko_no_psk", noPsk[1], "33b2a45433f617f8d5756bef80236d75093e00ec5c9dd944b3d94e1ef197595f");
+        check("rk", rk, "67e288ca554f24a93fc00ca8de46464b5d073847ef8ac608886dd36df2c18915");
+        check("ko_no_psk", noPsk[1], "767ae26e0fa0f1521e47881a432e84ec1c7e2e39e366fc91a73d7d161253fcf5");
 
         byte[] ko = Kdf.deriveInitialKeys(ss0, psk)[1];
-        check("ko", ko, "c97ef8b6197ef667e239417b0591f60f2629d866ef361d5d65a0c5fc7121a5ca");
+        check("ko", ko, "cdcf880089e3ba4474cb31d8c0a9cafecd4305a36df0863bb29e6bb7a4f57095");
 
         byte[][] chainKeys = Kdf.initChainKeys(rk, ko);
-        check("cks", chainKeys[0], "3661a6af9baac21464ce846fb4fedd5e4fe04418abd7c06fbafa1eab00793463");
-        check("ckr", chainKeys[1], "ce07c169720a0c584383b734aaadb85822a11ed0dcf8b6d85c0227c5a16d0207");
+        check("cks", chainKeys[0], "66a92507bab110fd0b3c202f2c5fb63934561f11b93b19933bc71620bfd44cc9");
+        check("ckr", chainKeys[1], "786123816c9ec3f47b84e81559c667199fb9f82e2d48850def487e98400ee136");
+
+        check("associated_data", Kdf.associatedData(epoch, n, dir), "030000000000000000000000000000000501");
 
         byte[][] ckMk = Kdf.ckToMk(chainKeys[0], ko, n, dir);
-        check("ck_next", ckMk[0], "a26e208c3ac69bcfa62e610e7e3a9756e2b0a2b6490106cdb4a1d9e603097db9");
-        check("mk", ckMk[1], "7aac00baba8867704cd1194c941b55d98541d0ff824a73b7c2c100b82e242ff0");
+        check("ck_next", ckMk[0], "bb10ed44318760afe18f478d8202e9c93d14f0b0d98212cad7a3aebcd435f4a4");
+        check("mk", ckMk[1], "1cef43405771368fcfe124e98a8b002c4857e8e79ae915014fb063ac903aabfd");
 
         check("tk_initiator", Kdf.deriveKoCommitKey(rk, ko, Constants.ROLE_INITIATOR, epoch),
-                "986117955a708048077101dfe7cc9b6707c532cdea7b287315455ac13b29eaad");
+                "a18c68adc59ecfce7a3d928f6b8c948ab4ec883dc1280e1215176fe38a1929a5");
         check("tk_responder", Kdf.deriveKoCommitKey(rk, ko, Constants.ROLE_RESPONDER, epoch),
-                "5b81cd6939f44d6a578287b513cc238985bd7211e10a28b92eb11bc963ff5c13");
+                "0fef373853f95036971163f68f08f59cb7a45e4cc52181e36c8718fb1bd904c2");
         check("commit_initiator", Kdf.commitEntropy(sessionId, Constants.ROLE_INITIATOR, epoch, rI),
                 "d36f44eb6cf083f091f53c55cf46cb810a1d1784cfd835d8d2de29afa8dae226");
 
         byte[] koEnhanced = Kdf.deriveEnhancedKo(ko, rI, rR);
-        check("ko_enhanced", koEnhanced, "4ca992f8c43d2a392bff9a84293ae909f3fd321864d50b27e496f53574fa173f");
+        check("ko_enhanced", koEnhanced, "819b2fb48dcf3344c7e2f2fb30f998817ae172286b07219b38a040f6f3b9ffee");
 
         byte[] rkRatchet = Kdf.ratchetRk(rk, ssRatchet, koEnhanced);
-        check("rk_ratchet", rkRatchet, "6bfdccd72f835148db1f721d3aa7d956138de0df4d66cef82c99150bd0209f48");
+        check("rk_ratchet", rkRatchet, "54d7aaadf047ee4d97a47469e285ab76903958f3744f748a0d8b8d61ee30b8f3");
 
         byte[] koRatchet = Kdf.deriveKo(rkRatchet, koEnhanced);
-        check("ko_ratchet", koRatchet, "0c6f74f915634c9ba40146f9a2a7f9feaefa55decbece2c89d5c5d0337555a1b");
+        check("ko_ratchet", koRatchet, "077867b7c0371fcdeadfde56f4896253e85d971078811ef880a5ffe70ddba04a");
 
+        check("ratchet_confirm", Kdf.ratchetConfirm(rkRatchet, koRatchet),
+                "11d4d96364d1a7689f2581b8e7e433a499eb934fc2acb78282fbf01a1ebb3e11");
         check("resumption_psk", Kdf.deriveResumptionPsk(rkRatchet, koRatchet),
-                "168daa8f5f91ae0e607919f3dbacc7c2604e85a926a0ce457ac2ef1bf0d315cf");
+                "e1935b0830a596b6b4d6c75b434c5e2ae163e140caac06ba5d339b7368b717bc");
     }
 }

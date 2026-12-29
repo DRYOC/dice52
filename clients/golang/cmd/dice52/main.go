@@ -1,13 +1,11 @@
 package main
 
 import (
-	"crypto/rand"
 	"fmt"
 
-	"github.com/dryoc/dice52/pkg/dice52"
+	"github.com/dryoc/dice52/clients/golang/pkg/dice52"
 
 	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
 )
 
 func main() {
@@ -37,10 +35,18 @@ func main() {
 		return
 	}
 
-	// Generate Dilithium key pairs
-	fmt.Println("Generating Dilithium3 identity keys...")
-	idPubA, idPrivA, _ := mode3.GenerateKey(rand.Reader)
-	idPubB, idPrivB, _ := mode3.GenerateKey(rand.Reader)
+	// Generate hybrid identity keys: a signature needs both halves to verify
+	fmt.Println("Generating hybrid identity keys (Dilithium3 + Ed25519)...")
+	idPubA, idPrivA, err := dice52.GenerateIdentity()
+	if err != nil {
+		fmt.Printf("Identity key generation failed: %v\n", err)
+		return
+	}
+	idPubB, idPrivB, err := dice52.GenerateIdentity()
+	if err != nil {
+		fmt.Printf("Identity key generation failed: %v\n", err)
+		return
+	}
 
 	// Section 4.1: Bob signs his prekeys with his identity key
 	fmt.Println()
@@ -133,7 +139,8 @@ func main() {
 	}
 
 	// Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
-	// its own direction key, so neither party can choose Ko alone.
+	// its own direction key, so neither party can choose Ko alone. It must
+	// complete before the first message: Send refuses until it has.
 	fmt.Println()
 	fmt.Println("--- Ko Enhancement ---")
 	alice.SetInitiator(true)
@@ -218,6 +225,7 @@ func main() {
 		return
 	}
 	fmt.Printf("  Kyber ciphertext size: %d bytes\n", len(response.CT))
+	fmt.Printf("  Key confirmation tag size: %d bytes\n", len(response.Confirm))
 
 	fmt.Println("Alice finalizing hybrid ratchet...")
 	err = alice.FinalizeRatchet(response)

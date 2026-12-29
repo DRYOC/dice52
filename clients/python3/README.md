@@ -45,7 +45,7 @@ make demo
 from dice52 import (
     Session,
     generate_kem_keypair,
-    generate_signing_keypair,
+    generate_identity,
     generate_x25519_keypair,
     sign_prekeys,
     initiator_handshake,
@@ -61,8 +61,11 @@ kem_pub_a, kem_priv_a = generate_kem_keypair()
 kem_pub_b, kem_priv_b = generate_kem_keypair()
 ecdh_pub_a, ecdh_priv_a = generate_x25519_keypair()
 ecdh_pub_b, ecdh_priv_b = generate_x25519_keypair()
-id_pub_a, id_priv_a = generate_signing_keypair()
-id_pub_b, id_priv_b = generate_signing_keypair()
+
+# Hybrid identity keys (Dilithium3 + Ed25519): a signature needs both
+# halves to verify
+id_pub_a, id_priv_a = generate_identity()
+id_pub_b, id_priv_b = generate_identity()
 
 # Bob signs his prekeys with his identity key
 prekey_sig = sign_prekeys(id_priv_b, kem_pub_b, ecdh_pub_b)
@@ -125,7 +128,8 @@ bob = Session(
     peer_ecdh_pub=ecdh_pub_a,
 )
 
-# Ko enhancement: mix fresh randomness from both parties into Ko
+# Ko enhancement: mix fresh randomness from both parties into Ko.
+# It must complete before the first message: send refuses until it has.
 alice_commit = alice.ko_start_enhancement()
 bob_commit = bob.ko_start_enhancement()
 alice_reveal = alice.ko_process_commit(bob_commit)

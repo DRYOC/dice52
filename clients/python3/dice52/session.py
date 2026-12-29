@@ -1,11 +1,11 @@
 """Session management for Dice52 protocol."""
 
 import base64
+import hmac
 import threading
 from typing import Optional, Tuple
 
 from kyber_py.kyber import Kyber768
-from dilithium_py.dilithium import Dilithium3
 from Crypto.Cipher import ChaCha20_Poly1305
 
 from .types import (
@@ -18,6 +18,8 @@ from .types import (
     Message,
     Header,
     RatchetMessage,
+    IdentityPublicKey,
+    IdentityPrivateKey,
     KoCommitMessage,
     KoRevealMessage,
     KoEnhancementState,
@@ -27,6 +29,8 @@ from .kdf import (
     ck_to_mk,
     init_chain_keys,
     ratchet_rk,
+    ratchet_confirm,
+    associated_data,
     derive_ko,
     derive_ko_commit_key,
     commit_entropy,
@@ -36,7 +40,13 @@ from .kdf import (
     kem_context,
     derive_resumption_psk,
 )
-from .handshake import generate_kem_keypair, generate_x25519_keypair, x25519_shared_secret
+from .handshake import (
+    generate_kem_keypair,
+    generate_x25519_keypair,
+    x25519_shared_secret,
+    sign,
+    verify,
+)
 from .error import (
     Dice52Error,
     EpochExhausted,
@@ -70,9 +80,9 @@ class Session:
         ckr: bytes,
         kem_pub: bytes,
         kem_priv: bytes,
-        id_pub: bytes,
-        id_priv: bytes,
-        peer_id: bytes,
+        id_pub: IdentityPublicKey,
+        id_priv: IdentityPrivateKey,
+        peer_id: IdentityPublicKey,
         is_initiator: bool = True,
         ecdh_pub: Optional[bytes] = None,
         ecdh_priv: Optional[bytes] = None,
@@ -128,7 +138,10 @@ class Session:
         self._ko_enhancement: Optional[KoEnhancementState] = None
         self._ko_enhanced: bool = False
         self._is_initiator = is_initiator
-        
+
+        # A ratchet message was sent and its response is awaited (Section 12.4)
+        self._ratchet_pending: bool = False
+
         self._paranoid_config = ParanoidConfig()
         self._last_ko_enhanced_epoch: int = 0
         self._pending_ko_reenhance: bool = False
@@ -172,32 +185,40 @@ class Session:
             
         Raises:
             EpochExhausted: If epoch message limit reached
+            KoEnhancementError: If Ko enhancement has not completed
         """
         with self._lock:
             # Section 14: Enforce epoch limit (configurable in paranoid mode)
             max_messages = self._get_max_messages_per_epoch()
             if self._ns >= max_messages:
                 raise EpochExhausted("Epoch exhausted: rekey required")
-            
-            next_ck, mk = ck_to_mk(self._cks, self._ko, self._ns, 0)
+
+            # Section 7.1: no application message before the ordering key is
+            # enhanced, or while a re-enhancement is due (Section 7.2.2). The
+            # commit-reveal also confirms that the peer derived the same keys.
+            if not self._ko_enhanced or self._pending_ko_reenhance:
+                raise KoEnhancementError("Ko enhancement required before sending")
+
+            # Section 9: the message key is bound to the sender's role
+            dir_byte, _ = self._roles()
+            next_ck, mk = ck_to_mk(self._cks, self._ko, self._ns, dir_byte)
             self._cks = next_ck
-            
-            # Section 11.1: AD must include version, epoch, message number, direction
+
+            # Section 10.1: AD covers version, epoch, message number and direction
             header = Header(
                 version=VERSION,
                 epoch=self._epoch,
                 msg_num=self._ns,
-                direction="send",
             )
-            ad = header.to_json()
-            
+            ad = associated_data(self._epoch, self._ns, dir_byte)
+
             ct = encrypt(mk, self._session_id, self._epoch, self._ns, ad, pt)
             # Note: Python doesn't guarantee secure zeroing, but clear anyway
             mk = bytes(len(mk))
             self._ns += 1
-            
+
             return Message(
-                header=base64.b64encode(ad).decode('ascii'),
+                header=base64.b64encode(header.to_json()).decode('ascii'),
                 body=base64.b64encode(ct).decode('ascii'),
             )
     
@@ -216,9 +237,11 @@ class Session:
             ReplayDetected: If message number is too low
         """
         with self._lock:
-            ad = base64.b64decode(msg.header)
-            header = Header.from_json(ad)
-            
+            header = Header.from_json(base64.b64decode(msg.header))
+
+            if header.version != VERSION:
+                raise Dice52Error("Unsupported protocol version")
+
             # Section 16: Message numbers must be monotonically increasing
             if header.msg_num < self._nr:
                 raise ReplayDetected("Message number too low")
@@ -229,32 +252,45 @@ class Session:
             if header.epoch != self._epoch:
                 raise EpochMismatch("Epoch mismatch")
             
-            # Derive MK using message number from header (use dir=0 to match sender)
-            next_ck, mk = ck_to_mk(self._ckr, self._ko, header.msg_num, 0)
-            self._ckr = next_ck
-            
-            # Reconstruct AD with send direction for decryption (match sender's AD)
-            recv_header = Header(
-                version=header.version,
-                epoch=header.epoch,
-                msg_num=header.msg_num,
-                direction="send",  # Match sender's AD
-            )
-            recv_ad = recv_header.to_json()
-            
-            pt = decrypt(mk, self._session_id, header.epoch, header.msg_num, recv_ad, ct)
+            # Section 13: no message number at or beyond the epoch limit. This also
+            # bounds the work an unauthenticated header can cause below.
+            if header.msg_num >= DEFAULT_MAX_MESSAGES_PER_EPOCH:
+                raise EpochExhausted("Message number beyond the epoch limit")
+
+            # Section 11: derive MK on a copy of the chain, stepping over the numbers
+            # of lost messages. The direction is the peer's role, taken from the
+            # session and not from the message. CKr and Nr are replaced only once
+            # the AEAD has accepted the message.
+            _, dir_byte = self._roles()
+            ck = self._ckr
+            for n in range(self._nr, header.msg_num):
+                ck, _ = ck_to_mk(ck, self._ko, n, dir_byte)
+            next_ck, mk = ck_to_mk(ck, self._ko, header.msg_num, dir_byte)
+
+            ad = associated_data(header.epoch, header.msg_num, dir_byte)
+
+            pt = decrypt(mk, self._session_id, header.epoch, header.msg_num, ad, ct)
             mk = bytes(len(mk))
-            
+
+            self._ckr = next_ck
             self._nr = header.msg_num + 1
             return pt
-    
-    def _apply_ratchet(self, ss: bytes, as_initiator: bool) -> None:
-        """Internal ratchet application (Section 12.5)."""
+
+    def _ratchet_keys(self, ss: bytes) -> Tuple[bytes, bytes, bytes]:
+        """
+        Derive the keys a ratchet with shared secret ss leads to, and their
+        confirmation tag, without changing the session (Section 12.5).
+        """
         # The old Ko keys both derivations, so entropy that entered through Ko
         # (PSK, commit-reveal contributions) carries into the new RK and Ko.
-        new_rk = ratchet_rk(self._rk, ss, self._ko)
-        self._ko = derive_ko(new_rk, self._ko)
-        self._rk = new_rk
+        rk = ratchet_rk(self._rk, ss, self._ko)
+        ko = derive_ko(rk, self._ko)
+        return rk, ko, ratchet_confirm(rk, ko)
+
+    def _apply_ratchet(self, rk: bytes, ko: bytes, as_initiator: bool) -> None:
+        """Move the session to the keys of a PQ ratchet step (Section 12.5)."""
+        self._rk = rk
+        self._ko = ko
 
         # Reinitialize chain keys
         cks, ckr = init_chain_keys(self._rk, self._ko)
@@ -269,7 +305,8 @@ class Session:
         self._ns = 0
         self._nr = 0
         self._epoch += 1
-        
+        self._ratchet_pending = False  # An offer made in the previous epoch is void
+
         # Paranoid mode: Check if Ko re-enhancement is needed (Section 7.2)
         if self._paranoid_config.enabled and self._paranoid_config.ko_reenhance_interval > 0:
             epochs_since_last_enhance = self._epoch - self._last_ko_enhanced_epoch
@@ -283,7 +320,7 @@ class Session:
         return ROLE_RESPONDER, ROLE_INITIATOR
 
     def initiate_ratchet(self) -> RatchetMessage:
-        """Initiate a hybrid PQ ratchet with Dilithium signature (Section 12.2)."""
+        """Initiate a hybrid PQ ratchet, signed with the identity key (Section 12.2)."""
         with self._lock:
             # Generate new Kyber key pair
             self._kem_pub, self._kem_priv = generate_kem_keypair()
@@ -295,8 +332,9 @@ class Session:
             # signed message cannot be replayed in another session or epoch
             to_sign = _ratchet_signed_data(self._session_id, self._epoch, self._kem_pub, self._ecdh_pub)
 
-            signature = Dilithium3.sign(self._id_priv, to_sign)
-            
+            signature = sign(self._id_priv, to_sign)
+            self._ratchet_pending = True
+
             return RatchetMessage(
                 pub_key=self._kem_pub,
                 ecdh_pub=self._ecdh_pub,
@@ -313,7 +351,7 @@ class Session:
             # Verify signature over SessionID || Epoch || KEMPub || ECDHPub
             to_verify = _ratchet_signed_data(self._session_id, self._epoch, msg.pub_key, msg.ecdh_pub)
 
-            if not Dilithium3.verify(self._peer_id, to_verify, msg.sig):
+            if not verify(self._peer_id, to_verify, msg.sig):
                 raise InvalidRatchetSignature("Ratchet signature verification failed")
             
             # Generate ephemeral X25519 key pair for response
@@ -330,19 +368,27 @@ class Session:
                 ss_pq, ss_ecdh, kem_context(msg.pub_key, msg.ecdh_pub, ciphertext, ecdh_pub)
             )
 
-            # Apply ratchet with hybrid shared secret (responder)
-            self._apply_ratchet(ss_hybrid, as_initiator=False)
-            
+            # The tag over the new keys lets the initiator tell this response from
+            # a forged one before it replaces its own keys
+            rk, ko, confirm = self._ratchet_keys(ss_hybrid)
+            self._apply_ratchet(rk, ko, as_initiator=False)
+
             return RatchetMessage(
                 pub_key=None,
                 ecdh_pub=ecdh_pub,
                 sig=None,
                 ct=ciphertext,
+                confirm=confirm,
             )
-    
+
     def finalize_ratchet(self, msg: RatchetMessage) -> None:
         """Finalize the hybrid ratchet on the initiator side (Section 12.4)."""
         with self._lock:
+            # Take a response only while our own ratchet message is unanswered, so
+            # that an unsolicited or replayed one cannot move the session to new keys
+            if not self._ratchet_pending:
+                raise KemError("No ratchet in progress")
+
             if msg.ct is None or msg.ecdh_pub is None:
                 raise KemError("Missing ciphertext or ECDH key in ratchet message")
             
@@ -357,7 +403,15 @@ class Session:
                 ss_pq, ss_ecdh, kem_context(self._kem_pub, self._ecdh_pub, msg.ct, msg.ecdh_pub)
             )
 
-            self._apply_ratchet(ss_hybrid, as_initiator=True)
+            # Decapsulation accepts any ciphertext, so the shared secret alone proves
+            # nothing. Only the peer, who holds RK and Ko, can produce the tag over
+            # the new keys: check it before anything changes, and leave the ratchet
+            # pending on failure so the genuine response can still arrive.
+            rk, ko, confirm = self._ratchet_keys(ss_hybrid)
+            if msg.confirm is None or not hmac.compare_digest(confirm, msg.confirm):
+                raise KemError("Ratchet confirmation invalid")
+
+            self._apply_ratchet(rk, ko, as_initiator=True)
     
     @property
     def epoch(self) -> int:

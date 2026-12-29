@@ -12,7 +12,7 @@ public final class Constants {
     }
 
     /** Protocol version */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     /** Key length in bytes */
     public static final int KEY_LEN = 32;
@@ -32,6 +32,7 @@ public final class Constants {
 
     // Ratchet info (Section 12)
     public static final byte[] RK_RATCHET_INFO = "Dice52-RK-Ratchet".getBytes(StandardCharsets.UTF_8);
+    public static final byte[] RATCHET_CONFIRM_INFO = "Dice52-Ratchet-Confirm".getBytes(StandardCharsets.UTF_8);
 
     // Hybrid KEM info strings (Section 3.1, 3.4)
     public static final byte[] HYBRID_SS_INFO = "Dice52-Hybrid-SS".getBytes(StandardCharsets.UTF_8);
@@ -62,8 +63,15 @@ public final class Constants {
             .getBytes(StandardCharsets.UTF_8);
     public static final byte[] SIG_CONTEXT_RATCHET = "Dice52-PQ-Signature/ratchet".getBytes(StandardCharsets.UTF_8);
 
-    // Role bytes that separate the two directions of the Ko commit-reveal
-    // exchange (Section 7.1)
+    // Role bytes: who a party was in the handshake. They separate the two
+    // directions of the Ko commit-reveal exchange (Section 7.1) and of the
+    // application messages (Section 9).
     public static final byte ROLE_INITIATOR = 0x01;
     public static final byte ROLE_RESPONDER = 0x02;
+
+    // Sizes of the hybrid identity key and signature (Section 3.2): the
+    // Dilithium3 part followed by the Ed25519 part. Bouncy Castle 1.78.1 makes
+    // Dilithium3 signatures of 3309 bytes, not the 3293 of the round 3 scheme.
+    public static final int IDENTITY_PUBLIC_KEY_SIZE = 1952 + 32;
+    public static final int SIGNATURE_SIZE = 3309 + 64;
 }

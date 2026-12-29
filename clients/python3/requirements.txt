@@ -4,7 +4,7 @@
 kyber-py>=1.2.0
 dilithium-py>=1.4.0
 
-# Classical cryptography (X25519 for hybrid KEM)
+# Classical cryptography (X25519 for hybrid KEM, Ed25519 for hybrid signatures)
 cryptography>=46.0.0
 
 # Symmetric cryptography

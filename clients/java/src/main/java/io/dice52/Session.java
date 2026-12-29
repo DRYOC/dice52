@@ -6,10 +6,10 @@ import org.bouncycastle.crypto.params.AEADParameters;
 import org.bouncycastle.crypto.params.KeyParameter;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
-import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.crystals.kyber.*;
 
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.concurrent.locks.ReentrantLock;
@@ -36,9 +36,9 @@ public class Session {
     private KyberPrivateKeyParameters kemPriv; // Our KEM private key
     private X25519PublicKeyParameters ecdhPub; // Our X25519 public key for hybrid KEM
     private X25519PrivateKeyParameters ecdhPriv; // Our X25519 private key for hybrid KEM
-    private DilithiumPublicKeyParameters idPub; // Our identity public key
-    private DilithiumPrivateKeyParameters idPriv; // Our identity private key
-    private DilithiumPublicKeyParameters peerId; // Peer's identity public key
+    private Types.IdentityPublicKey idPub; // Our identity public key
+    private Types.IdentityPrivateKey idPriv; // Our identity private key
+    private Types.IdentityPublicKey peerId; // Peer's identity public key
 
     private final int sessionId;
 
@@ -50,6 +50,9 @@ public class Session {
     private long lastKoEnhancedEpoch;
     private boolean pendingKoReenhance;
 
+    // A ratchet message was sent and its response is awaited (Section 12.4)
+    private boolean ratchetPending;
+
     public Session(
             int sessionId,
             byte[] rk,
@@ -58,9 +61,9 @@ public class Session {
             byte[] ckr,
             KyberPublicKeyParameters kemPub,
             KyberPrivateKeyParameters kemPriv,
-            DilithiumPublicKeyParameters idPub,
-            DilithiumPrivateKeyParameters idPriv,
-            DilithiumPublicKeyParameters peerId,
+            Types.IdentityPublicKey idPub,
+            Types.IdentityPrivateKey idPriv,
+            Types.IdentityPublicKey peerId,
             boolean isInitiator) {
         this.sessionId = sessionId;
         this.rk = rk;
@@ -106,9 +109,9 @@ public class Session {
             X25519PublicKeyParameters ecdhPub,
             X25519PrivateKeyParameters ecdhPriv,
             X25519PublicKeyParameters peerEcdhPub,
-            DilithiumPublicKeyParameters idPub,
-            DilithiumPrivateKeyParameters idPriv,
-            DilithiumPublicKeyParameters peerId,
+            Types.IdentityPublicKey idPub,
+            Types.IdentityPrivateKey idPriv,
+            Types.IdentityPublicKey peerId,
             boolean isInitiator) {
         this.sessionId = sessionId;
         this.rk = rk;
@@ -187,7 +190,8 @@ public class Session {
     /**
      * Send encrypts and sends a message (Section 11).
      */
-    public Types.Message send(byte[] pt) throws Dice52Exception.EpochExhausted {
+    public Types.Message send(byte[] pt)
+            throws Dice52Exception.EpochExhausted, Dice52Exception.KoEnhancementError {
         lock.lock();
         try {
             // Section 14: Enforce epoch limit
@@ -196,20 +200,27 @@ public class Session {
                 throw new Dice52Exception.EpochExhausted("Epoch exhausted: rekey required");
             }
 
-            byte[][] ckMk = Kdf.ckToMk(cks, ko, ns, (byte) 0);
+            // Section 7.1: no application message before the ordering key is
+            // enhanced, or while a re-enhancement is due (Section 7.2.2). The
+            // commit-reveal also confirms that the peer derived the same keys.
+            if (!koEnhanced || pendingKoReenhance) {
+                throw new Dice52Exception.KoEnhancementError("Ko enhancement required before sending");
+            }
+
+            // Section 9: the message key is bound to the sender's role
+            byte dir = localRole();
+            byte[][] ckMk = Kdf.ckToMk(cks, ko, ns, dir);
             cks = ckMk[0];
             byte[] mk = ckMk[1];
 
-            // Section 11.1: AD must include version, epoch, message number, direction
-            Types.Header header = new Types.Header(Constants.VERSION, epoch, ns, "send");
-            byte[] ad = header.toJson();
-
-            byte[] ct = Crypto.encrypt(mk, sessionId, epoch, ns, ad, pt);
+            // Section 10.1: AD covers version, epoch, message number and direction
+            Types.Header header = new Types.Header(Constants.VERSION, epoch, ns);
+            byte[] ct = Crypto.encrypt(mk, sessionId, epoch, ns, Kdf.associatedData(epoch, ns, dir), pt);
             Crypto.zeroBytes(mk);
             ns++;
 
             return new Types.Message(
-                    Base64.getEncoder().encodeToString(ad),
+                    Base64.getEncoder().encodeToString(header.toJson()),
                     Base64.getEncoder().encodeToString(ct));
         } finally {
             lock.unlock();
@@ -222,8 +233,11 @@ public class Session {
     public byte[] receive(Types.Message msg) throws Dice52Exception {
         lock.lock();
         try {
-            byte[] ad = Base64.getDecoder().decode(msg.header);
-            Types.Header header = Types.Header.fromJson(ad);
+            Types.Header header = Types.Header.fromJson(Base64.getDecoder().decode(msg.header));
+
+            if (header.version != Constants.VERSION) {
+                throw new Dice52Exception("Unsupported protocol version");
+            }
 
             // Section 16: Message numbers must be monotonically increasing
             if (header.msgNum < nr) {
@@ -237,18 +251,31 @@ public class Session {
                 throw new Dice52Exception.EpochMismatch("Epoch mismatch");
             }
 
-            // Derive MK using message number from header
-            byte[][] ckMk = Kdf.ckToMk(ckr, ko, header.msgNum, (byte) 0);
-            ckr = ckMk[0];
+            // Section 13: no message number at or beyond the epoch limit. This also
+            // bounds the work an unauthenticated header can cause below.
+            if (header.msgNum >= Constants.DEFAULT_MAX_MESSAGES_PER_EPOCH) {
+                throw new Dice52Exception.EpochExhausted("Message number beyond the epoch limit");
+            }
+
+            // Section 11: derive MK on a copy of the chain, stepping over the numbers
+            // of lost messages. The direction is the peer's role, taken from the
+            // session and not from the message. CKr and Nr are replaced only once
+            // the AEAD has accepted the message.
+            byte dir = peerRole();
+            byte[] ck = ckr;
+            for (long n = nr; n < header.msgNum; n++) {
+                byte[][] skipped = Kdf.ckToMk(ck, ko, n, dir);
+                Crypto.zeroBytes(skipped[1]); // Key of a lost message, never used
+                ck = skipped[0];
+            }
+            byte[][] ckMk = Kdf.ckToMk(ck, ko, header.msgNum, dir);
             byte[] mk = ckMk[1];
 
-            // Reconstruct AD with send direction for decryption
-            Types.Header recvHeader = new Types.Header(header.version, header.epoch, header.msgNum, "send");
-            byte[] recvAd = recvHeader.toJson();
-
-            byte[] pt = Crypto.decrypt(mk, sessionId, header.epoch, header.msgNum, recvAd, ct);
+            byte[] pt = Crypto.decrypt(mk, sessionId, header.epoch, header.msgNum,
+                    Kdf.associatedData(header.epoch, header.msgNum, dir), ct);
             Crypto.zeroBytes(mk);
 
+            ckr = ckMk[0];
             nr = header.msgNum + 1;
             return pt;
         } finally {
@@ -256,12 +283,24 @@ public class Session {
         }
     }
 
-    private void applyRatchet(byte[] ss, boolean asInitiator) {
+    /**
+     * Derive the keys a ratchet with shared secret ss leads to, and their
+     * confirmation tag, without changing the session (Section 12.5).
+     *
+     * @return array of [root_key, ko, confirm]
+     */
+    private byte[][] ratchetKeys(byte[] ss) {
         // The old Ko keys both derivations, so entropy that entered through Ko
         // (PSK, commit-reveal contributions) carries into the new RK and Ko.
         byte[] newRk = Kdf.ratchetRk(rk, ss, ko);
-        ko = Kdf.deriveKo(newRk, ko);
+        byte[] newKo = Kdf.deriveKo(newRk, ko);
+        return new byte[][] { newRk, newKo, Kdf.ratchetConfirm(newRk, newKo) };
+    }
+
+    // Move the session to the keys of a PQ ratchet step (Section 12.5)
+    private void applyRatchet(byte[] newRk, byte[] newKo, boolean asInitiator) {
         rk = newRk;
+        ko = newKo;
 
         // Reinitialize chain keys
         byte[][] chainKeys = Kdf.initChainKeys(rk, ko);
@@ -277,6 +316,7 @@ public class Session {
         ns = 0;
         nr = 0;
         epoch++;
+        ratchetPending = false; // An offer made in the previous epoch is void
 
         // Paranoid mode: Check if Ko re-enhancement is needed
         if (paranoidConfig.enabled && paranoidConfig.koReenhanceInterval > 0) {
@@ -287,12 +327,12 @@ public class Session {
         }
     }
 
-    // Role byte of this party in the Ko commit-reveal exchange
+    // Role byte of this party
     private byte localRole() {
         return isInitiator ? Constants.ROLE_INITIATOR : Constants.ROLE_RESPONDER;
     }
 
-    // Role byte of the peer in the Ko commit-reveal exchange
+    // Role byte of the peer
     private byte peerRole() {
         return isInitiator ? Constants.ROLE_RESPONDER : Constants.ROLE_INITIATOR;
     }
@@ -309,7 +349,7 @@ public class Session {
     }
 
     /**
-     * Initiate a hybrid PQ ratchet with Dilithium signature (Section 12.2).
+     * Initiate a hybrid PQ ratchet with a hybrid signature (Section 12.2).
      */
     public Types.RatchetMessage initiateRatchet() {
         lock.lock();
@@ -330,13 +370,11 @@ public class Session {
 
             // Sign both public keys, bound to this session and epoch so the
             // signed message cannot be replayed in another session or epoch
-            byte[] toSign = ratchetSignedData(sessionId, epoch, pubKeyBytes, ecdhPubBytes);
+            byte[] signature = Handshake.sign(idPriv,
+                    ratchetSignedData(sessionId, epoch, pubKeyBytes, ecdhPubBytes));
+            ratchetPending = true;
 
-            DilithiumSigner signer = new DilithiumSigner();
-            signer.init(true, idPriv);
-            byte[] signature = signer.generateSignature(toSign);
-
-            return new Types.RatchetMessage(pubKeyBytes, ecdhPubBytes, signature, null);
+            return new Types.RatchetMessage(pubKeyBytes, ecdhPubBytes, signature, null, null);
         } finally {
             lock.unlock();
         }
@@ -354,12 +392,7 @@ public class Session {
             }
 
             // Verify signature over SessionID || Epoch || KEMPub || ECDHPub
-            byte[] toVerify = ratchetSignedData(sessionId, epoch, msg.pubKey, msg.ecdhPub);
-
-            DilithiumSigner verifier = new DilithiumSigner();
-            verifier.init(false, peerId);
-
-            if (!verifier.verifySignature(toVerify, msg.sig)) {
+            if (!Handshake.verify(peerId, ratchetSignedData(sessionId, epoch, msg.pubKey, msg.ecdhPub), msg.sig)) {
                 throw new Dice52Exception.InvalidRatchetSignature("Ratchet signature verification failed");
             }
 
@@ -384,10 +417,12 @@ public class Session {
             byte[] ssHybrid = Kdf.deriveHybridSharedSecret(encap.getSecret(), ssEcdh,
                     Kdf.kemContext(msg.pubKey, msg.ecdhPub, encap.getEncapsulation(), respEcdhPubBytes));
 
-            // Apply ratchet with hybrid shared secret (responder)
-            applyRatchet(ssHybrid, false);
+            // The tag over the new keys lets the initiator tell this response from
+            // a forged one before it replaces its own keys
+            byte[][] keys = ratchetKeys(ssHybrid);
+            applyRatchet(keys[0], keys[1], false); // Responder
 
-            return new Types.RatchetMessage(null, respEcdhPubBytes, null, encap.getEncapsulation());
+            return new Types.RatchetMessage(null, respEcdhPubBytes, null, encap.getEncapsulation(), keys[2]);
         } finally {
             lock.unlock();
         }
@@ -399,6 +434,12 @@ public class Session {
     public void finalizeRatchet(Types.RatchetMessage msg) throws Dice52Exception.KemError {
         lock.lock();
         try {
+            // Take a response only while our own ratchet message is unanswered, so
+            // that an unsolicited or replayed one cannot move the session to new keys
+            if (!ratchetPending) {
+                throw new Dice52Exception.KemError("No ratchet in progress");
+            }
+
             if (msg.ct == null || msg.ecdhPub == null) {
                 throw new Dice52Exception.KemError("Missing ciphertext or ECDH key");
             }
@@ -415,7 +456,16 @@ public class Session {
             byte[] ssHybrid = Kdf.deriveHybridSharedSecret(ssPq, ssEcdh,
                     Kdf.kemContext(kemPub.getEncoded(), ecdhPub.getEncoded(), msg.ct, msg.ecdhPub));
 
-            applyRatchet(ssHybrid, true); // Initiator
+            // Decapsulation accepts any ciphertext, so the shared secret alone proves
+            // nothing. Only the peer, who holds RK and Ko, can produce the tag over
+            // the new keys: check it before anything changes, and leave the ratchet
+            // pending on failure so the genuine response can still arrive.
+            byte[][] keys = ratchetKeys(ssHybrid);
+            if (!MessageDigest.isEqual(keys[2], msg.confirm)) {
+                throw new Dice52Exception.KemError("Ratchet confirmation invalid");
+            }
+
+            applyRatchet(keys[0], keys[1], true); // Initiator
         } finally {
             lock.unlock();
         }

@@ -3,7 +3,7 @@
 from .crypto import rand_bytes
 from .handshake import (
     generate_kem_keypair,
-    generate_signing_keypair,
+    generate_identity,
     generate_x25519_keypair,
     sign_prekeys,
     initiator_handshake,
@@ -28,10 +28,10 @@ def main():
     ecdh_pub_a, ecdh_priv_a = generate_x25519_keypair()
     ecdh_pub_b, ecdh_priv_b = generate_x25519_keypair()
     
-    # Generate Dilithium identity key pairs
-    print("Generating Dilithium3 identity keys...")
-    id_pub_a, id_priv_a = generate_signing_keypair()
-    id_pub_b, id_priv_b = generate_signing_keypair()
+    # Generate hybrid identity keys: a signature needs both halves to verify
+    print("Generating hybrid identity keys (Dilithium3 + Ed25519)...")
+    id_pub_a, id_priv_a = generate_identity()
+    id_pub_b, id_priv_b = generate_identity()
     
     # Section 4.1: Bob signs his prekeys with his identity key
     print("\nBob signing his prekeys...")
@@ -104,7 +104,8 @@ def main():
     )
 
     # Section 7.1: Ko enhancement (commit-reveal). Each side encrypts under
-    # its own direction key, so neither party can choose Ko alone.
+    # its own direction key, so neither party can choose Ko alone. It must
+    # complete before the first message: send refuses until it has.
     print("\n--- Ko Enhancement ---")
     alice_commit = alice.ko_start_enhancement()
     bob_commit = bob.ko_start_enhancement()
@@ -149,6 +150,7 @@ def main():
     print("Bob responding to hybrid ratchet...")
     response = bob.respond_ratchet(ratchet_msg)
     print(f"  Kyber ciphertext size: {len(response.ct)} bytes")
+    print(f"  Key confirmation tag size: {len(response.confirm)} bytes")
     
     print("Alice finalizing hybrid ratchet...")
     alice.finalize_ratchet(response)

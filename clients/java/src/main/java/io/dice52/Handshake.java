@@ -2,15 +2,19 @@ package io.dice52;
 
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
 import org.bouncycastle.crypto.agreement.X25519Agreement;
+import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator;
 import org.bouncycastle.crypto.generators.X25519KeyPairGenerator;
 import org.bouncycastle.crypto.params.*;
+import org.bouncycastle.crypto.signers.Ed25519Signer;
 import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.crystals.kyber.*;
 
 import java.security.SecureRandom;
+import java.util.Arrays;
 
 /**
- * Handshake protocol using hybrid KEM (Kyber768 + X25519) and Dilithium3.
+ * Handshake protocol using hybrid KEM (Kyber768 + X25519) and hybrid
+ * signatures (Dilithium3 + Ed25519).
  */
 public class Handshake {
 
@@ -89,6 +93,63 @@ public class Handshake {
     }
 
     /**
+     * Generate a hybrid identity key pair: one Dilithium3 key and one Ed25519
+     * key (Section 4).
+     *
+     * @return AsymmetricCipherKeyPair containing a Types.IdentityPublicKey and
+     *         a Types.IdentityPrivateKey
+     */
+    public static AsymmetricCipherKeyPair generateIdentity() {
+        AsymmetricCipherKeyPair mldsa = generateSigningKeypair();
+
+        Ed25519KeyPairGenerator gen = new Ed25519KeyPairGenerator();
+        gen.init(new Ed25519KeyGenerationParameters(SECURE_RANDOM));
+        AsymmetricCipherKeyPair ed25519 = gen.generateKeyPair();
+
+        return new AsymmetricCipherKeyPair(
+                new Types.IdentityPublicKey((DilithiumPublicKeyParameters) mldsa.getPublic(),
+                        (Ed25519PublicKeyParameters) ed25519.getPublic()),
+                new Types.IdentityPrivateKey((DilithiumPrivateKeyParameters) mldsa.getPrivate(),
+                        (Ed25519PrivateKeyParameters) ed25519.getPrivate()));
+    }
+
+    /**
+     * Sign data with both keys of a hybrid identity (Section 3.2):
+     * Sig = Sig_mldsa || Sig_ed25519
+     */
+    static byte[] sign(Types.IdentityPrivateKey idPriv, byte[] data) {
+        DilithiumSigner mldsa = new DilithiumSigner();
+        mldsa.init(true, idPriv.mldsa);
+
+        Ed25519Signer ed25519 = new Ed25519Signer();
+        ed25519.init(true, idPriv.ed25519);
+        ed25519.update(data, 0, data.length);
+
+        return Kdf.concat(mldsa.generateSignature(data), ed25519.generateSignature());
+    }
+
+    /**
+     * Accept a hybrid signature only if both of its halves verify, so a forger
+     * has to break Dilithium and Ed25519 (Section 3.2).
+     */
+    static boolean verify(Types.IdentityPublicKey idPub, byte[] data, byte[] sig) {
+        if (sig == null || sig.length != Constants.SIGNATURE_SIZE) {
+            return false;
+        }
+        int mldsaLen = sig.length - Ed25519PrivateKeyParameters.SIGNATURE_SIZE;
+
+        DilithiumSigner mldsa = new DilithiumSigner();
+        mldsa.init(false, idPub.mldsa);
+
+        Ed25519Signer ed25519 = new Ed25519Signer();
+        ed25519.init(false, idPub.ed25519);
+        ed25519.update(data, 0, data.length);
+
+        return mldsa.verifySignature(data, Arrays.copyOfRange(sig, 0, mldsaLen))
+                && ed25519.verifySignature(Arrays.copyOfRange(sig, mldsaLen, sig.length));
+    }
+
+    /**
      * Initiator encapsulate: Alice encapsulates to Bob's public key (Section 7).
      * 
      * @return EncapsulationResult containing shared secret and ciphertext
@@ -116,29 +177,22 @@ public class Handshake {
      * Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
      */
     public static byte[] signPrekeys(
-            DilithiumPrivateKeyParameters idPriv,
+            Types.IdentityPrivateKey idPriv,
             KyberPublicKeyParameters kemPub,
             X25519PublicKeyParameters ecdhPub) {
-        byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded());
-
-        DilithiumSigner signer = new DilithiumSigner();
-        signer.init(true, idPriv);
-        return signer.generateSignature(toSign);
+        return sign(idPriv, Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded()));
     }
 
     /**
      * Verify the responder's signature over its prekeys (Section 4.1).
      */
     public static boolean verifyPrekeys(
-            DilithiumPublicKeyParameters idPub,
+            Types.IdentityPublicKey idPub,
             KyberPublicKeyParameters kemPub,
             X25519PublicKeyParameters ecdhPub,
             byte[] sig) {
-        byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded());
-
-        DilithiumSigner verifier = new DilithiumSigner();
-        verifier.init(false, idPub);
-        return verifier.verifySignature(toVerify, sig);
+        return verify(idPub, Kdf.concat(Constants.SIG_CONTEXT_PREKEY, kemPub.getEncoded(), ecdhPub.getEncoded()),
+                sig);
     }
 
     /**
@@ -155,9 +209,9 @@ public class Handshake {
             KyberPublicKeyParameters peerKem,
             X25519PublicKeyParameters peerEcdh,
             byte[] prekeySig,
-            DilithiumPublicKeyParameters peerId,
-            DilithiumPrivateKeyParameters idPriv,
-            DilithiumPublicKeyParameters idPub)
+            Types.IdentityPublicKey peerId,
+            Types.IdentityPrivateKey idPriv,
+            Types.IdentityPublicKey idPub)
             throws Dice52Exception.InvalidHandshakeSignature {
         // Verify the responder's prekey signature
         if (!verifyPrekeys(peerId, peerKem, peerEcdh, prekeySig)) {
@@ -187,11 +241,7 @@ public class Handshake {
         // responder's prekeys and both handshake values
         byte[] th = Kdf.transcriptHash(idPub.getEncoded(), peerId.getEncoded(), peerKemBytes, peerEcdhBytes,
                 encapResult.ciphertext, ecdhPubBytes);
-        byte[] toSign = Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th);
-
-        DilithiumSigner signer = new DilithiumSigner();
-        signer.init(true, idPriv);
-        byte[] signature = signer.generateSignature(toSign);
+        byte[] signature = sign(idPriv, Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th));
 
         // Bind the shared secret to the transcript
         byte[] ss = Kdf.deriveHandshakeSecret(ssHybrid, th);
@@ -213,8 +263,8 @@ public class Handshake {
             KyberPublicKeyParameters kemPub,
             X25519PrivateKeyParameters ecdhPriv,
             X25519PublicKeyParameters ecdhPub,
-            DilithiumPublicKeyParameters peerId,
-            DilithiumPublicKeyParameters idPub)
+            Types.IdentityPublicKey peerId,
+            Types.IdentityPublicKey idPub)
             throws Dice52Exception.InvalidHandshakeSignature {
         byte[] kemPubBytes = kemPub.getEncoded();
         byte[] ecdhPubBytes = ecdhPub.getEncoded();
@@ -222,12 +272,7 @@ public class Handshake {
         // Verify signature over the transcript hash
         byte[] th = Kdf.transcriptHash(peerId.getEncoded(), idPub.getEncoded(), kemPubBytes, ecdhPubBytes,
                 msg.kyberCt, msg.ecdhPub);
-        byte[] toVerify = Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th);
-
-        DilithiumSigner verifier = new DilithiumSigner();
-        verifier.init(false, peerId);
-
-        if (!verifier.verifySignature(toVerify, msg.sig)) {
+        if (!verify(peerId, Kdf.concat(Constants.SIG_CONTEXT_HANDSHAKE, th), msg.sig)) {
             throw new Dice52Exception.InvalidHandshakeSignature("Handshake signature verification failed");
         }
 

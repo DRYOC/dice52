@@ -1,10 +1,13 @@
 //! Constants and types for the Dice52 protocol.
 
+use ed25519_dalek::{SigningKey, VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
+use pqcrypto_dilithium::dilithium3;
+use pqcrypto_traits::sign::PublicKey as SignPublicKey;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Protocol version
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// Protocol-specified info strings (Section 7, 8, 9)
 pub const RK_INFO: &[u8] = b"Dice52-RK";
@@ -15,6 +18,7 @@ pub const MK_INFO: &[u8] = b"Dice52-MK";
 
 /// Ratchet info (Section 12)
 pub const RK_RATCHET_INFO: &[u8] = b"Dice52-RK-Ratchet";
+pub const RATCHET_CONFIRM_INFO: &[u8] = b"Dice52-Ratchet-Confirm";
 
 /// Hybrid KEM info strings (Section 3.1, 3.4)
 pub const HYBRID_SS_INFO: &[u8] = b"Dice52-Hybrid-SS";
@@ -44,10 +48,15 @@ pub const SIG_CONTEXT_PREKEY: &[u8] = b"Dice52-PQ-Signature/prekey";
 pub const SIG_CONTEXT_HANDSHAKE: &[u8] = b"Dice52-PQ-Signature/handshake";
 pub const SIG_CONTEXT_RATCHET: &[u8] = b"Dice52-PQ-Signature/ratchet";
 
-/// Role bytes that separate the two directions of the Ko
-/// commit-reveal exchange (Section 7.1)
+/// Role bytes: who a party was in the handshake. They separate the two
+/// directions of the Ko commit-reveal exchange (Section 7.1) and of the
+/// application messages (Section 9).
 pub const ROLE_INITIATOR: u8 = 0x01;
 pub const ROLE_RESPONDER: u8 = 0x02;
+
+/// Sizes of the hybrid identity key and signature (Section 3.2)
+pub const IDENTITY_PUBLIC_KEY_SIZE: usize = dilithium3::public_key_bytes() + PUBLIC_KEY_LENGTH;
+pub const SIGNATURE_SIZE: usize = dilithium3::signature_bytes() + SIGNATURE_LENGTH;
 
 /// Key length in bytes
 pub const KEY_LEN: usize = 32;
@@ -113,7 +122,7 @@ pub struct HandshakeMessage {
     pub kyber_ct: Vec<u8>,
     /// X25519 ephemeral public key (32 bytes)
     pub ecdh_pub: Vec<u8>,
-    /// Dilithium signature over the handshake transcript hash (Section 6.4)
+    /// Signature over the handshake transcript hash (Section 6.4)
     pub sig: Vec<u8>,
 }
 
@@ -133,13 +142,16 @@ pub struct RatchetMessage {
     pub pub_key: Option<Vec<u8>>,
     /// X25519 public key (32 bytes)
     pub ecdh_pub: Option<Vec<u8>>,
-    /// Dilithium signature over session_id || epoch || pub_key || ecdh_pub
+    /// Signature over session_id || epoch || pub_key || ecdh_pub
     pub sig: Option<Vec<u8>>,
     /// KEM ciphertext (for responder)
     pub ct: Option<Vec<u8>>,
+    /// Key confirmation tag over the new keys (for responder)
+    pub confirm: Option<Vec<u8>>,
 }
 
-/// Header includes all AD fields required by Section 11.1
+/// Header carries the public fields of a message. The associated data is
+/// built from them and from the sender's role (Section 10.1).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
     /// Protocol version
@@ -151,9 +163,34 @@ pub struct Header {
     /// Message number
     #[serde(rename = "n")]
     pub msg_num: u64,
-    /// Direction ("send" or "receive")
-    #[serde(rename = "d")]
-    pub direction: String,
+}
+
+/// A party's long-term hybrid verification key (Section 4)
+#[derive(Clone)]
+pub struct IdentityPublicKey {
+    /// Dilithium public key
+    pub mldsa: dilithium3::PublicKey,
+    /// Ed25519 public key
+    pub ed25519: VerifyingKey,
+}
+
+impl IdentityPublicKey {
+    /// Returns the encoding that is hashed into the handshake transcript:
+    /// IK = MLDSA_pub || Ed25519_pub (Section 3.2)
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.mldsa.as_bytes().to_vec();
+        bytes.extend_from_slice(self.ed25519.as_bytes());
+        bytes
+    }
+}
+
+/// A party's long-term hybrid signing key (Section 4)
+#[derive(Clone)]
+pub struct IdentityPrivateKey {
+    /// Dilithium private key
+    pub mldsa: dilithium3::SecretKey,
+    /// Ed25519 private key
+    pub ed25519: SigningKey,
 }
 
 /// Ko enhancement commit message (Section 7.1.2)

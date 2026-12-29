@@ -2,23 +2,23 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::Mutex;
-use pqcrypto_dilithium::dilithium3;
 use pqcrypto_kyber::kyber768;
 use pqcrypto_traits::kem::{Ciphertext, PublicKey as KemPublicKey, SharedSecret};
-use pqcrypto_traits::sign::DetachedSignature;
 
 use crate::crypto::{decrypt, encrypt, rand_bytes, zero_bytes};
 use crate::error::{Dice52Error, Result};
-use crate::handshake::{generate_kem_keypair, generate_x25519_keypair, x25519_shared_secret};
+use crate::handshake::{
+    generate_kem_keypair, generate_x25519_keypair, sign, verify, x25519_shared_secret,
+};
 use crate::kdf::{
-    ck_to_mk, commit_entropy, derive_enhanced_ko, derive_hybrid_shared_secret, derive_ko,
-    derive_ko_commit_key, derive_resumption_psk, init_chain_keys, kem_context, ratchet_rk,
-    verify_commit,
+    associated_data, ck_to_mk, commit_entropy, constant_time_eq, derive_enhanced_ko,
+    derive_hybrid_shared_secret, derive_ko, derive_ko_commit_key, derive_resumption_psk,
+    init_chain_keys, kem_context, ratchet_confirm, ratchet_rk, verify_commit,
 };
 use crate::types::{
-    Header, KoCommitMessage, KoEnhancementState, KoRevealMessage, Message, ParanoidConfig,
-    RatchetMessage, DEFAULT_MAX_MESSAGES_PER_EPOCH, ROLE_INITIATOR, ROLE_RESPONDER,
-    SIG_CONTEXT_RATCHET, VERSION,
+    Header, IdentityPrivateKey, IdentityPublicKey, KoCommitMessage, KoEnhancementState,
+    KoRevealMessage, Message, ParanoidConfig, RatchetMessage, DEFAULT_MAX_MESSAGES_PER_EPOCH,
+    ROLE_INITIATOR, ROLE_RESPONDER, SIG_CONTEXT_RATCHET, VERSION,
 };
 
 /// Builds the data signed by a ratchet initiator (Section 12.2):
@@ -59,18 +59,21 @@ struct SessionInner {
     /// Our KEM public key (Kyber)
     kem_pub: kyber768::PublicKey,
 
+    /// A ratchet message was sent and its response is awaited (Section 12.4)
+    ratchet_pending: bool,
+
     /// Our X25519 private key for hybrid KEM
     ecdh_priv: Vec<u8>,
     /// Our X25519 public key for hybrid KEM
     ecdh_pub: Vec<u8>,
 
-    /// Our identity private key (Dilithium)
-    id_priv: dilithium3::SecretKey,
-    /// Our identity public key (Dilithium) - kept for potential future use
+    /// Our identity private key (hybrid: Dilithium + Ed25519)
+    id_priv: IdentityPrivateKey,
+    /// Our identity public key - kept for potential future use
     #[allow(dead_code)]
-    id_pub: dilithium3::PublicKey,
+    id_pub: IdentityPublicKey,
     /// Peer's identity public key
-    peer_id: dilithium3::PublicKey,
+    peer_id: IdentityPublicKey,
 
     /// Session ID
     session_id: u32,
@@ -105,9 +108,9 @@ impl Session {
         ckr: [u8; 32],
         kem_pub: kyber768::PublicKey,
         kem_priv: kyber768::SecretKey,
-        id_pub: dilithium3::PublicKey,
-        id_priv: dilithium3::SecretKey,
-        peer_id: dilithium3::PublicKey,
+        id_pub: IdentityPublicKey,
+        id_priv: IdentityPrivateKey,
+        peer_id: IdentityPublicKey,
     ) -> Self {
         Self::new_with_role(
             session_id, rk, ko, cks, ckr, kem_pub, kem_priv, id_pub, id_priv, peer_id, true,
@@ -124,9 +127,9 @@ impl Session {
         ckr: [u8; 32],
         kem_pub: kyber768::PublicKey,
         kem_priv: kyber768::SecretKey,
-        id_pub: dilithium3::PublicKey,
-        id_priv: dilithium3::SecretKey,
-        peer_id: dilithium3::PublicKey,
+        id_pub: IdentityPublicKey,
+        id_priv: IdentityPrivateKey,
+        peer_id: IdentityPublicKey,
         is_initiator: bool,
     ) -> Self {
         // Generate initial X25519 keypair
@@ -143,6 +146,7 @@ impl Session {
                 epoch: 0,
                 kem_priv,
                 kem_pub,
+                ratchet_pending: false,
                 ecdh_priv,
                 ecdh_pub,
                 id_priv,
@@ -172,9 +176,9 @@ impl Session {
         ecdh_pub: Vec<u8>,
         ecdh_priv: Vec<u8>,
         _peer_ecdh_pub: Vec<u8>, // Stored for future ratchets
-        id_pub: dilithium3::PublicKey,
-        id_priv: dilithium3::SecretKey,
-        peer_id: dilithium3::PublicKey,
+        id_pub: IdentityPublicKey,
+        id_priv: IdentityPrivateKey,
+        peer_id: IdentityPublicKey,
         is_initiator: bool,
     ) -> Self {
         Self {
@@ -188,6 +192,7 @@ impl Session {
                 epoch: 0,
                 kem_priv,
                 kem_pub,
+                ratchet_pending: false,
                 ecdh_priv,
                 ecdh_pub,
                 id_priv,
@@ -247,24 +252,35 @@ impl Session {
             return Err(Dice52Error::EpochExhausted);
         }
 
-        let (next_ck, mut mk) = ck_to_mk(&inner.cks, &inner.ko, inner.ns, 0);
+        // Section 7.1: no application message before the ordering key is
+        // enhanced, or while a re-enhancement is due (Section 7.2.2). The
+        // commit-reveal also confirms that the peer derived the same keys.
+        if !inner.ko_enhanced || inner.pending_ko_reenhance {
+            return Err(Dice52Error::KoEnhancementError(
+                "Ko enhancement required before sending".into(),
+            ));
+        }
+
+        // Section 9: the message key is bound to the sender's role
+        let (dir, _) = Self::roles(&inner);
+        let (next_ck, mut mk) = ck_to_mk(&inner.cks, &inner.ko, inner.ns, dir);
         inner.cks = next_ck;
 
-        // Section 11.1: AD must include version, epoch, message number, direction
+        // Section 10.1: AD covers version, epoch, message number and direction
         let header = Header {
             version: VERSION,
             epoch: inner.epoch,
             msg_num: inner.ns,
-            direction: "send".to_string(),
         };
-        let ad = serde_json::to_vec(&header).expect("Header serialization should not fail");
+        let header = serde_json::to_vec(&header).expect("Header serialization should not fail");
+        let ad = associated_data(inner.epoch, inner.ns, dir);
 
         let ct = encrypt(&mk, inner.session_id, inner.epoch, inner.ns, &ad, pt);
         zero_bytes(&mut mk); // Zero message key after use
         inner.ns += 1;
 
         Ok(Message {
-            header: BASE64.encode(&ad),
+            header: BASE64.encode(&header),
             body: BASE64.encode(&ct),
         })
     }
@@ -273,12 +289,18 @@ impl Session {
     pub fn receive(&self, msg: &Message) -> Result<Vec<u8>> {
         let mut inner = self.inner.lock();
 
-        let ad = BASE64
+        let header = BASE64
             .decode(&msg.header)
             .map_err(|e| Dice52Error::InvalidHeaderEncoding(e.to_string()))?;
 
-        let header: Header = serde_json::from_slice(&ad)
+        let header: Header = serde_json::from_slice(&header)
             .map_err(|e| Dice52Error::InvalidHeaderFormat(e.to_string()))?;
+
+        if header.version != VERSION {
+            return Err(Dice52Error::InvalidHeaderFormat(
+                "unsupported protocol version".into(),
+            ));
+        }
 
         // Section 16: Message numbers must be monotonically increasing
         if header.msg_num < inner.nr {
@@ -294,32 +316,39 @@ impl Session {
             return Err(Dice52Error::EpochMismatch);
         }
 
-        // Derive MK using message number from header (use dir=0 to match sender)
-        let (next_ck, mut mk) = ck_to_mk(&inner.ckr, &inner.ko, header.msg_num, 0);
-        inner.ckr = next_ck;
+        // Section 13: no message number at or beyond the epoch limit. This also
+        // bounds the work an unauthenticated header can cause below.
+        if header.msg_num >= DEFAULT_MAX_MESSAGES_PER_EPOCH {
+            return Err(Dice52Error::EpochExhausted);
+        }
 
-        // Reconstruct AD with send direction for decryption (match sender's AD)
-        let recv_header = Header {
-            version: header.version,
-            epoch: header.epoch,
-            msg_num: header.msg_num,
-            direction: "send".to_string(),
-        };
-        let recv_ad =
-            serde_json::to_vec(&recv_header).expect("Header serialization should not fail");
+        // Section 11: derive MK on a copy of the chain, stepping over the numbers
+        // of lost messages. The direction is the peer's role, taken from the
+        // session and not from the message. CKr and Nr are replaced only once
+        // the AEAD has accepted the message.
+        let (_, dir) = Self::roles(&inner);
+        let mut ck = inner.ckr;
+        for n in inner.nr..header.msg_num {
+            let (next, mut skipped) = ck_to_mk(&ck, &inner.ko, n, dir);
+            zero_bytes(&mut skipped); // Key of a lost message, never used
+            ck = next;
+        }
+        let (next_ck, mut mk) = ck_to_mk(&ck, &inner.ko, header.msg_num, dir);
 
         let pt = decrypt(
             &mk,
             inner.session_id,
             header.epoch,
             header.msg_num,
-            &recv_ad,
+            &associated_data(header.epoch, header.msg_num, dir),
             &ct,
         );
         zero_bytes(&mut mk); // Zero message key after use
+        let pt = pt?;
 
+        inner.ckr = next_ck;
         inner.nr = header.msg_num + 1;
-        pt
+        Ok(pt)
     }
 
     /// Initiate a hybrid PQ ratchet with Dilithium signature (Section 12.2)
@@ -335,19 +364,21 @@ impl Session {
         let (ecdh_pub, ecdh_priv) = generate_x25519_keypair();
         inner.ecdh_priv = ecdh_priv;
         inner.ecdh_pub = ecdh_pub.clone();
+        inner.ratchet_pending = true;
 
         // Sign both public keys, bound to this session and epoch so the
         // signed message cannot be replayed in another session or epoch
         let pub_bytes = inner.kem_pub.as_bytes();
         let to_sign = ratchet_signed_data(inner.session_id, inner.epoch, pub_bytes, &ecdh_pub);
 
-        let sig = dilithium3::detached_sign(&to_sign, &inner.id_priv);
+        let sig = sign(&inner.id_priv, &to_sign);
 
         Ok(RatchetMessage {
             pub_key: Some(pub_bytes.to_vec()),
             ecdh_pub: Some(ecdh_pub),
-            sig: Some(sig.as_bytes().to_vec()),
+            sig: Some(sig),
             ct: None,
+            confirm: None,
         })
     }
 
@@ -370,11 +401,9 @@ impl Session {
         let to_verify =
             ratchet_signed_data(inner.session_id, inner.epoch, pub_key_bytes, peer_ecdh_pub);
 
-        let sig = dilithium3::DetachedSignature::from_bytes(sig_bytes)
-            .map_err(|_| Dice52Error::InvalidRatchetSignature)?;
-
-        dilithium3::verify_detached_signature(&sig, &to_verify, &inner.peer_id)
-            .map_err(|_| Dice52Error::InvalidRatchetSignature)?;
+        if !verify(&inner.peer_id, &to_verify, sig_bytes) {
+            return Err(Dice52Error::InvalidRatchetSignature);
+        }
 
         // Parse peer's new Kyber public key
         let peer_pub = kyber768::PublicKey::from_bytes(pub_key_bytes)
@@ -396,20 +425,29 @@ impl Session {
             &kem_context(pub_key_bytes, peer_ecdh_pub, ct.as_bytes(), &ecdh_pub),
         );
 
-        // Apply ratchet with hybrid shared secret (responder)
-        Self::apply_ratchet_inner(&mut inner, &ss_hybrid, false);
+        // The tag over the new keys lets the initiator tell this response from
+        // a forged one before it replaces its own keys
+        let (rk, ko, confirm) = Self::ratchet_keys(&inner, &ss_hybrid);
+        Self::apply_ratchet_inner(&mut inner, rk, ko, false); // Responder
 
         Ok(RatchetMessage {
             pub_key: None,
             ecdh_pub: Some(ecdh_pub),
             sig: None,
             ct: Some(ct.as_bytes().to_vec()),
+            confirm: Some(confirm.to_vec()),
         })
     }
 
     /// Finalize the hybrid ratchet on the initiator side (Section 12.4)
     pub fn finalize_ratchet(&self, msg: &RatchetMessage) -> Result<()> {
         let mut inner = self.inner.lock();
+
+        // Take a response only while our own ratchet message is unanswered, so
+        // that an unsolicited or replayed one cannot move the session to new keys
+        if !inner.ratchet_pending {
+            return Err(Dice52Error::KemError("no ratchet in progress".into()));
+        }
 
         let ct_bytes = msg.ct.as_ref().ok_or(Dice52Error::KemError(
             "missing ciphertext in ratchet message".into(),
@@ -439,17 +477,38 @@ impl Session {
             ),
         );
 
-        Self::apply_ratchet_inner(&mut inner, &ss_hybrid, true); // Initiator
+        // Decapsulation accepts any ciphertext, so the shared secret alone proves
+        // nothing. Only the peer, who holds RK and Ko, can produce the tag over
+        // the new keys: check it before anything changes, and leave the ratchet
+        // pending on failure so the genuine response can still arrive.
+        let (rk, ko, confirm) = Self::ratchet_keys(&inner, &ss_hybrid);
+        if !constant_time_eq(&confirm, msg.confirm.as_deref().unwrap_or_default()) {
+            return Err(Dice52Error::KemError("ratchet confirmation invalid".into()));
+        }
+
+        Self::apply_ratchet_inner(&mut inner, rk, ko, true); // Initiator
         Ok(())
     }
 
-    /// Internal ratchet application (Section 12.5)
-    fn apply_ratchet_inner(inner: &mut SessionInner, ss: &[u8], as_initiator: bool) {
+    /// Derives the keys a ratchet with shared secret ss leads to, and their
+    /// confirmation tag, without changing the session (Section 12.5)
+    fn ratchet_keys(inner: &SessionInner, ss: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
         // The old Ko keys both derivations, so entropy that entered through Ko
         // (PSK, commit-reveal contributions) carries into the new RK and Ko.
-        let new_rk = ratchet_rk(&inner.rk, ss, &inner.ko);
-        inner.ko = derive_ko(&new_rk, &inner.ko);
-        inner.rk = new_rk;
+        let rk = ratchet_rk(&inner.rk, ss, &inner.ko);
+        let ko = derive_ko(&rk, &inner.ko);
+        (rk, ko, ratchet_confirm(&rk, &ko))
+    }
+
+    /// Moves the session to the keys of a PQ ratchet step (Section 12.5)
+    fn apply_ratchet_inner(
+        inner: &mut SessionInner,
+        rk: [u8; 32],
+        ko: [u8; 32],
+        as_initiator: bool,
+    ) {
+        inner.rk = rk;
+        inner.ko = ko;
 
         // Reinitialize chain keys
         let (cks, ckr) = init_chain_keys(&inner.rk, &inner.ko);
@@ -465,6 +524,7 @@ impl Session {
         inner.ns = 0;
         inner.nr = 0;
         inner.epoch += 1;
+        inner.ratchet_pending = false; // An offer made in the previous epoch is void
 
         // Paranoid mode: Check if Ko re-enhancement is needed (Section 7.2)
         if inner.paranoid_config.enabled && inner.paranoid_config.ko_reenhance_interval > 0 {
@@ -931,7 +991,7 @@ mod tests {
     use super::*;
     use crate::handshake::tests::{new_test_party, run_handshake, TestParty};
     use crate::kdf::derive_initial_keys;
-    use crate::types::PSK_LEN;
+    use crate::types::{KEY_LEN, PSK_LEN};
 
     fn new_test_session(
         own: &TestParty,
@@ -958,9 +1018,9 @@ mod tests {
             own.ecdh_pub.clone(),
             own.ecdh_priv.clone(),
             peer.ecdh_pub.clone(),
-            own.id_pub,
-            own.id_priv,
-            peer.id_pub,
+            own.id_pub.clone(),
+            own.id_priv.clone(),
+            peer.id_pub.clone(),
             initiator,
         )
     }
@@ -1017,6 +1077,7 @@ mod tests {
     #[test]
     fn test_send_receive() {
         let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
 
         let plaintext = b"Quantum-safe hello!";
         let msg = alice.send(plaintext).unwrap();
@@ -1028,6 +1089,7 @@ mod tests {
     #[test]
     fn test_multiple_messages() {
         let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
 
         for i in 0..5 {
             let plaintext = format!("Message {}", i);
@@ -1035,6 +1097,52 @@ mod tests {
             let decrypted = bob.receive(&msg).unwrap();
             assert_eq!(decrypted, plaintext.as_bytes());
         }
+    }
+
+    /// A message that fails authentication must leave the receiver as it was
+    /// (Section 11). Before, one forged message replaced the receiving chain
+    /// key and moved the counter, and every later genuine message failed.
+    #[test]
+    fn test_forged_message_leaves_session_intact() {
+        let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
+        exchange(&alice, &bob, "before the forgery");
+
+        let limit = DEFAULT_MAX_MESSAGES_PER_EPOCH;
+        for n in [1, 7, limit - 1, limit] {
+            let header = Header {
+                version: VERSION,
+                epoch: 0,
+                msg_num: n,
+            };
+            let forged = Message {
+                header: BASE64.encode(serde_json::to_vec(&header).unwrap()),
+                body: BASE64.encode(rand_bytes(32)),
+            };
+            assert!(
+                bob.receive(&forged).is_err(),
+                "forged message number {n} accepted"
+            );
+        }
+
+        exchange(&alice, &bob, "after the forgery");
+    }
+
+    /// Lost messages are stepped over and late ones are rejected (Sections 11, 14)
+    #[test]
+    fn test_receive_skips_lost_messages() {
+        let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
+
+        let lost = alice.send(b"lost").unwrap();
+        alice.send(b"also lost").unwrap();
+        exchange(&alice, &bob, "arrives");
+
+        assert!(
+            bob.receive(&lost).is_err(),
+            "a message older than one already received must be rejected"
+        );
+        exchange(&alice, &bob, "next");
     }
 
     #[test]
@@ -1149,14 +1257,44 @@ mod tests {
         exchange(&alice, &bob, "still protected after a ratchet");
     }
 
+    /// The commit-reveal runs under keys derived from Ko, so two parties that hold
+    /// different PSKs cannot complete it, and neither sends a message.
     #[test]
     fn test_session_with_mismatched_psk() {
         let (psk_alice, psk_bob) = (rand_bytes(PSK_LEN), rand_bytes(PSK_LEN));
         let (alice, bob) = create_test_sessions_with_psk(Some(&psk_alice), Some(&psk_bob));
 
-        // Decryption must fail when the two sides hold different PSKs
-        let msg = alice.send(b"hello").unwrap();
-        assert!(bob.receive(&msg).is_err());
+        let alice_commit = alice.ko_start_enhancement().unwrap();
+        let bob_commit = bob.ko_start_enhancement().unwrap();
+        assert!(
+            alice.ko_process_commit(&bob_commit).is_err(),
+            "alice accepted a commit made under another PSK"
+        );
+        assert!(
+            bob.ko_process_commit(&alice_commit).is_err(),
+            "bob accepted a commit made under another PSK"
+        );
+        assert!(
+            alice.send(b"hello").is_err(),
+            "send must be refused while Ko enhancement has not completed"
+        );
+    }
+
+    /// Section 7.1: no application message before the ordering key is enhanced
+    #[test]
+    fn test_send_requires_ko_enhancement() {
+        let (alice, bob) = create_test_sessions();
+
+        assert!(
+            matches!(
+                alice.send(b"too early"),
+                Err(Dice52Error::KoEnhancementError(_))
+            ),
+            "send must be refused before Ko enhancement"
+        );
+        run_ko_enhancement(&alice, &bob);
+        exchange(&alice, &bob, "after enhancement");
+        exchange(&bob, &alice, "and back");
     }
 
     /// With a PSK, knowing the handshake secret is not enough to derive the keys:
@@ -1171,6 +1309,7 @@ mod tests {
         let alice = new_test_session(&a, &b, &ss_alice, Some(&psk), true);
         let bob = new_test_session(&b, &a, &ss_bob, Some(&psk), false);
         let attacker = new_test_session(&b, &a, &ss_bob, None, false);
+        run_ko_enhancement(&alice, &bob);
 
         let msg = alice.send(b"secret").unwrap();
         // An attacker with SS₀ but no PSK must not decrypt
@@ -1197,6 +1336,76 @@ mod tests {
 
         exchange(&alice, &bob, "after ratchet");
         exchange(&bob, &alice, "and back");
+    }
+
+    /// A ratchet response is taken only while a ratchet message of our own is
+    /// unanswered, only with a valid key confirmation tag, and only once
+    /// (Section 12.4).
+    #[test]
+    fn test_ratchet_response_is_authenticated() {
+        let (alice, bob) = create_test_sessions();
+        run_ko_enhancement(&alice, &bob);
+
+        let random_response = || RatchetMessage {
+            pub_key: None,
+            ecdh_pub: Some(rand_bytes(32)),
+            sig: None,
+            ct: Some(rand_bytes(1088)),
+            confirm: Some(rand_bytes(KEY_LEN)),
+        };
+        assert!(
+            alice.finalize_ratchet(&random_response()).is_err(),
+            "a ratchet response was accepted with no ratchet in progress"
+        );
+
+        let init = alice.initiate_ratchet().unwrap();
+
+        // While the ratchet is in progress, a response is taken only with the
+        // tag over the new keys, which needs the session's RK and Ko
+        assert!(
+            alice.finalize_ratchet(&random_response()).is_err(),
+            "a forged response to a ratchet in progress was accepted"
+        );
+
+        let resp = bob.respond_ratchet(&init).unwrap();
+        for (name, altered) in [
+            (
+                "confirmation tag",
+                RatchetMessage {
+                    confirm: Some(rand_bytes(KEY_LEN)),
+                    ..resp.clone()
+                },
+            ),
+            (
+                "X25519 key",
+                RatchetMessage {
+                    ecdh_pub: Some(rand_bytes(32)),
+                    ..resp.clone()
+                },
+            ),
+            (
+                "no tag",
+                RatchetMessage {
+                    confirm: None,
+                    ..resp.clone()
+                },
+            ),
+        ] {
+            assert!(
+                alice.finalize_ratchet(&altered).is_err(),
+                "a response with an altered {name} was accepted"
+            );
+        }
+
+        // The rejected responses changed nothing: the genuine one still completes
+        alice.finalize_ratchet(&resp).unwrap();
+        assert!(
+            alice.finalize_ratchet(&resp).is_err(),
+            "a replayed ratchet response was accepted"
+        );
+
+        assert_eq!((alice.epoch(), bob.epoch()), (1, 1));
+        exchange(&alice, &bob, "still in step");
     }
 
     #[test]
@@ -1231,6 +1440,10 @@ mod tests {
         // Both sessions should need Ko re-enhancement after the ratchet
         assert!(alice.needs_ko_reenhancement());
         assert!(bob.needs_ko_reenhancement());
+        assert!(
+            alice.send(b"too early").is_err(),
+            "send must be refused while a Ko re-enhancement is due"
+        );
 
         let alice_commit = alice.ko_start_reenhancement().unwrap();
         let bob_commit = bob.ko_start_reenhancement().unwrap();
@@ -1272,6 +1485,7 @@ mod tests {
 
         // The exported value seeds Ko of the next session
         let (next1, next2) = create_test_sessions_with_psk(Some(&psk_alice), Some(&psk_bob));
+        run_ko_enhancement(&next1, &next2);
         exchange(&next1, &next2, "resumed");
     }
 }

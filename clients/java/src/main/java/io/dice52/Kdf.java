@@ -148,7 +148,35 @@ public class Kdf {
     }
 
     /**
+     * Derive the tag that proves the responder of a ratchet holds the new keys
+     * (Section 12.5). The initiator checks it before it replaces its own keys,
+     * so a response from anyone else changes nothing.
+     *
+     * Confirm = HKDF(IKM = RK', salt = Ko', "Dice52-Ratchet-Confirm")
+     */
+    public static byte[] ratchetConfirm(byte[] newRk, byte[] newKo) {
+        return hkdfExpandWithSalt(newRk, newKo, Constants.RATCHET_CONFIRM_INFO, Constants.KEY_LEN);
+    }
+
+    /**
+     * Encode the AEAD associated data of a message (Section 10.1):
+     * Version || Epoch || MessageNumber || dir
+     *
+     * dir is the role byte of the sender. A receiver passes its peer's role and
+     * never takes it from the message.
+     */
+    public static byte[] associatedData(long epoch, long n, byte dir) {
+        ByteBuffer buf = ByteBuffer.allocate(1 + 8 + 8 + 1);
+        buf.put((byte) Constants.VERSION);
+        buf.putLong(epoch);
+        buf.putLong(n);
+        buf.put(dir);
+        return buf.array();
+    }
+
+    /**
      * Derive the next chain key and a direction-bound message key (Section 9).
+     * dir is the role byte of the sender.
      *
      * CK_next || MK = HKDF(IKM = CK, salt = Ko, "Dice52-MK" || dir || n)
      *

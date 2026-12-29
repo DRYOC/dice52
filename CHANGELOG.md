@@ -5,6 +5,82 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-29
+
+Protocol Version 3. It is **not wire-compatible** with Version 2: signatures, identity keys, message keys, the associated data and the ratchet response change. See RFC Appendix B.1 for a side-by-side summary.
+
+### Security
+
+#### Hybrid Signatures (ML-DSA + Ed25519)
+- **Problem**: Key agreement was hybrid, authentication was not. Every signature was ML-DSA alone, so a break of ML-DSA let an attacker impersonate either party, while the same break of ML-KEM would have been absorbed by X25519.
+- **Fix**: An identity key is now an ML-DSA-65 key pair and an Ed25519 key pair. A signature is the two signatures concatenated, and it verifies only if both halves do (RFC Section 3.2). This covers the prekey, handshake and ratchet signatures.
+- The handshake transcript hash covers both halves of both identity keys
+
+#### Receiving: State Changed Before Authentication
+- **Problem**: `Receive` replaced the receiving chain key before the AEAD had accepted the message. One forged message with a plausible header, sent by an attacker who holds no key, left the receiver unable to decrypt every genuine message that followed. The Rust client also advanced its receive counter on a failed decryption, so later genuine messages were rejected as replays.
+- **Fix**: The message key is derived on a copy of the chain. The chain key and the counter are replaced only after the AEAD accepts the message (RFC Section 11).
+- A receiver now rejects message numbers at or above the 33-message epoch limit, which bounds the work a forged header can cause (RFC Section 13)
+
+#### Ratchet Response Was Not Authenticated
+- **Problem**: `FinalizeRatchet` applied any ratchet response, at any time. The response was not signed and ML-KEM decapsulation accepts any ciphertext, so a response made of random bytes, or a replay of a genuine one, moved the session to a new epoch with keys the peer does not have. In the Go client a session that held no KEM private key dereferenced a nil pointer.
+- **Fix**: The response carries a key confirmation tag, `Confirm = HKDF(IKM = RK', salt = Ko', "Dice52-Ratchet-Confirm")`. The initiator derives the new keys without applying them, checks the tag in constant time, and only then replaces its keys. Computing the tag takes `RK` and `Ko`, so only the peer can (RFC Sections 12.3 to 12.5).
+- A response is accepted only while a ratchet message of this party is unanswered, and only once. A rejected response leaves the ratchet pending, so the genuine one can still arrive.
+
+#### Direction Binding
+- **Problem**: The direction byte of the message key derivation was `0x00` in both directions, and the associated data carried the constant `send`. Only the chain keys separated the two directions.
+- **Fix**: `dir` is the role byte of the sender, in the message key derivation and in the associated data (RFC Sections 9 and 10.1). A receiver takes it from the session, never from the message.
+
+#### Ko Enhancement Before the First Message
+- **Problem**: The RFC required the Ko Enhancement Phase to complete before any message is sent, and the clients did not check. A party could send to a peer that had never shown it held the session keys.
+- **Fix**: `Send` returns an error until the enhancement has completed, and while a paranoid-mode re-enhancement is due (RFC Sections 7.1 and 7.2.2)
+
+### Fixed
+
+- **Lost messages**: a message number above the expected one was accepted by the replay check but could never be decrypted, and it corrupted the chain. The receiver now steps its chain over the numbers of lost messages. Messages delivered out of order are still rejected (RFC Sections 11 and 14).
+- **Associated data across clients**: the associated data was the JSON header as each client serialized it, and a receiver rebuilt it instead of using the bytes it received. The Python client's JSON differs in whitespace from the other three, so its messages did not authenticate at the other clients, nor theirs at it. The associated data is now a fixed 18-byte encoding, `Version || Epoch || MessageNumber || dir` (RFC Section 10.1).
+- **Go module path**: the module is now `github.com/dryoc/dice52/clients/golang`, the path the README already documented for imports. The previous path, `github.com/dryoc/dice52`, could not be fetched because `go.mod` is not at the repository root.
+- **Go session lock**: `InitiateRatchet`, `RespondRatchet` and `FinalizeRatchet` now take the session mutex, as the other methods do
+
+### Added
+
+- **Hybrid identity keys**: `GenerateIdentity`, `IdentityPublicKey`, `IdentityPrivateKey` (all clients; names follow each language)
+- **Ratchet key confirmation**: `RatchetConfirm`, and a `Confirm` field in the ratchet response
+- **`AssociatedData`**: the encoding of the AEAD associated data
+- Known-answer vectors for the associated data and the ratchet confirmation tag; every other vector changed with the identity key size and the direction byte (RFC Appendix A)
+- Tests for hybrid signatures, forged and lost messages, forged, altered and replayed ratchet responses, and sending before Ko enhancement
+- Test suites now run 26 (Go), 36 (Rust), 26 (Python 3) and 24 (Java) tests
+
+### Changed
+
+#### API (Go names; the Rust, Python 3 and Java clients mirror them)
+| Function | Change |
+|----------|--------|
+| `SignPrekeys`, `VerifyPrekeys`, `InitiatorHandshake`, `ResponderHandshake` | Identity keys are `*IdentityPrivateKey` and `*IdentityPublicKey` instead of Dilithium keys |
+| `Session.IDPriv`, `Session.IDPub`, `Session.PeerID` | Hybrid identity keys |
+| `Session.Send` | Returns an error until Ko enhancement has completed |
+| `Session.FinalizeRatchet` | Returns an error when no ratchet is pending, and for a response whose confirmation tag is missing or wrong |
+| `CKtoMK(ck, ko, n, dir)` | `dir` is the role byte of the sender |
+| `Header` | The `Direction` field is gone; the header is no longer the associated data |
+
+- Message header version is now `3`
+- A signature is 64 bytes longer, an identity public key is 1984 bytes (was 1952), and a ratchet response carries 32 more bytes
+- Rust: new dependency `ed25519-dalek`
+- Demos use hybrid identity keys and show the confirmation tag of the ratchet response
+
+### Known Limitations
+
+- **The clients' Dilithium libraries differ.** The Go and Python clients produce 3293-byte Dilithium3 signatures, the Rust and Java clients 3309-byte ones, so a client of one group cannot verify a signature of the other and a handshake between the groups fails. This predates this release: it comes from the library each client uses, not from the protocol. The clients agree on the whole key schedule (RFC Appendix A); no test yet runs a session between two different clients (RFC Sections 3.2 and 18.1).
+
+### Documentation
+
+- RFC updated to Version 3 (Sections 1, 2, 3.2, 4, 6, 7.1, 7.2.2, 9, 10, 11, 12.2–12.5, 13, 14, 15, 16), with new test vectors (Appendix A) and a summary of changes from Version 2 (Appendix B.1)
+- RFC Section 11 specifies the order of the receive steps and that a rejected message leaves the session state unchanged
+- RFC Section 10.2 states the nonce layout (three 4-byte fields)
+- RFC Sections 15 and 16 state what holds if both signature schemes are broken, and what a pre-shared key still protects then
+- README: hybrid signatures, and the Go installation path
+
+---
+
 ## [0.2.0] - 2026-12-17
 
 Protocol Version 2. It is **not wire-compatible** with Version 1: every derived key, the handshake signature and the ratchet signature change. See RFC Appendix B for a side-by-side summary.
@@ -423,6 +499,7 @@ Protocol Version 2. It is **not wire-compatible** with Version 1: every derived 
 
 ---
 
+[0.3.0]: https://github.com/dryoc/dice52/releases/tag/0.3.0
 [0.2.0]: https://github.com/dryoc/dice52/releases/tag/0.2.0
 [0.1.10]: https://github.com/dryoc/dice52/releases/tag/v0.1.10
 [0.1.9]: https://github.com/dryoc/dice52/releases/tag/v0.1.9

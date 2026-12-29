@@ -1,6 +1,7 @@
 package dice52
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 
@@ -40,18 +41,44 @@ func X25519SharedSecret(ourPriv, peerPub []byte) ([]byte, error) {
 	return ss[:], nil
 }
 
-// sign signs data with a Dilithium identity key
-func sign(idPriv *mode3.PrivateKey, data []byte) []byte {
-	sig := make([]byte, mode3.SignatureSize)
-	mode3.SignTo(idPriv, data, sig)
-	return sig
+// GenerateIdentity generates a hybrid identity key pair: one Dilithium key
+// and one Ed25519 key (Section 4)
+func GenerateIdentity() (*IdentityPublicKey, *IdentityPrivateKey, error) {
+	mldsaPub, mldsaPriv, err := mode3.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &IdentityPublicKey{MLDSA: mldsaPub, Ed25519: edPub},
+		&IdentityPrivateKey{MLDSA: mldsaPriv, Ed25519: edPriv}, nil
+}
+
+// sign signs data with both keys of a hybrid identity (Section 3.2):
+// Sig = Sig_mldsa || Sig_ed25519
+func sign(idPriv *IdentityPrivateKey, data []byte) []byte {
+	sig := make([]byte, mode3.SignatureSize, SignatureSize)
+	mode3.SignTo(idPriv.MLDSA, data, sig)
+	return append(sig, ed25519.Sign(idPriv.Ed25519, data)...)
+}
+
+// verify accepts a hybrid signature only if both of its halves verify, so a
+// forger has to break Dilithium and Ed25519 (Section 3.2)
+func verify(idPub *IdentityPublicKey, data, sig []byte) bool {
+	if len(sig) != SignatureSize || len(idPub.Ed25519) != ed25519.PublicKeySize {
+		return false
+	}
+	return mode3.Verify(idPub.MLDSA, data, sig[:mode3.SignatureSize]) &&
+		ed25519.Verify(idPub.Ed25519, data, sig[mode3.SignatureSize:])
 }
 
 // SignPrekeys signs the responder's Kyber and X25519 public keys with its
 // identity key (Section 4.1). The initiator verifies this signature before it
 // encapsulates, so it never sends a secret to keys the responder does not own.
 // Signed data: "Dice52-PQ-Signature/prekey" || KEMPub || ECDHPub
-func SignPrekeys(idPriv *mode3.PrivateKey, kemPub *kyber768.PublicKey, ecdhPub []byte) ([]byte, error) {
+func SignPrekeys(idPriv *IdentityPrivateKey, kemPub *kyber768.PublicKey, ecdhPub []byte) ([]byte, error) {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -60,33 +87,25 @@ func SignPrekeys(idPriv *mode3.PrivateKey, kemPub *kyber768.PublicKey, ecdhPub [
 }
 
 // VerifyPrekeys verifies the responder's signature over its prekeys (Section 4.1)
-func VerifyPrekeys(idPub *mode3.PublicKey, kemPub *kyber768.PublicKey, ecdhPub, sig []byte) bool {
+func VerifyPrekeys(idPub *IdentityPublicKey, kemPub *kyber768.PublicKey, ecdhPub, sig []byte) bool {
 	kemPubBytes, err := kemPub.MarshalBinary()
 	if err != nil {
 		return false
 	}
-	return mode3.Verify(idPub, concat([]byte(SigContextPrekey), kemPubBytes, ecdhPub), sig)
+	return verify(idPub, concat([]byte(SigContextPrekey), kemPubBytes, ecdhPub), sig)
 }
 
 // InitiatorHandshake is used to send the handshake message to the peer using hybrid KEM (Section 6.2).
 // prekeySig is the responder's signature over peerKEM and peerECDH, and peerID is
 // the responder's identity key. idPriv and idPub are the initiator's identity key pair.
 // Returns the handshake message, the handshake secret SS₀, and our X25519 private key for session storage
-func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte, peerID *mode3.PublicKey, idPriv *mode3.PrivateKey, idPub *mode3.PublicKey) (*HandshakeMessage, []byte, []byte, error) {
+func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte, peerID *IdentityPublicKey, idPriv *IdentityPrivateKey, idPub *IdentityPublicKey) (*HandshakeMessage, []byte, []byte, error) {
 	// Step 1: Verify the responder's prekey signature
 	if !VerifyPrekeys(peerID, peerKEM, peerECDH, prekeySig) {
 		return nil, nil, nil, errors.New("prekey signature invalid")
 	}
 
 	peerKEMBytes, err := peerKEM.MarshalBinary()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	idPubBytes, err := idPub.MarshalBinary()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	peerIDBytes, err := peerID.MarshalBinary()
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -114,7 +133,7 @@ func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte,
 
 	// Step 6: Sign the transcript hash, which covers both identities,
 	// the responder's prekeys and both handshake values
-	th := TranscriptHash(idPubBytes, peerIDBytes, peerKEMBytes, peerECDH, ct, ecdhPub)
+	th := TranscriptHash(idPub.Bytes(), peerID.Bytes(), peerKEMBytes, peerECDH, ct, ecdhPub)
 	sig := sign(idPriv, concat([]byte(SigContextHandshake), th))
 
 	// Step 7: Bind the shared secret to the transcript
@@ -127,23 +146,15 @@ func InitiatorHandshake(peerKEM *kyber768.PublicKey, peerECDH, prekeySig []byte,
 // kemPub and ecdhPub are the responder's own prekeys, peerID is the initiator's
 // identity key and idPub is the responder's own identity key.
 // Returns the handshake secret SS₀
-func ResponderHandshake(msg *HandshakeMessage, kemPriv *kyber768.PrivateKey, kemPub *kyber768.PublicKey, ecdhPriv, ecdhPub []byte, peerID *mode3.PublicKey, idPub *mode3.PublicKey) ([]byte, error) {
+func ResponderHandshake(msg *HandshakeMessage, kemPriv *kyber768.PrivateKey, kemPub *kyber768.PublicKey, ecdhPriv, ecdhPub []byte, peerID *IdentityPublicKey, idPub *IdentityPublicKey) ([]byte, error) {
 	kemPubBytes, err := kemPub.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	idPubBytes, err := idPub.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	peerIDBytes, err := peerID.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
 
 	// Step 1: Verify signature over the transcript hash
-	th := TranscriptHash(peerIDBytes, idPubBytes, kemPubBytes, ecdhPub, msg.KyberCT, msg.ECDHPub)
-	if !mode3.Verify(peerID, concat([]byte(SigContextHandshake), th), msg.Sig) {
+	th := TranscriptHash(peerID.Bytes(), idPub.Bytes(), kemPubBytes, ecdhPub, msg.KyberCT, msg.ECDHPub)
+	if !verify(peerID, concat([]byte(SigContextHandshake), th), msg.Sig) {
 		return nil, errors.New("handshake signature invalid")
 	}
 

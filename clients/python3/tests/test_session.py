@@ -1,20 +1,24 @@
 """Tests for Dice52 session functionality."""
 
+import base64
 from types import SimpleNamespace
 
 import pytest
-from dilithium_py.dilithium import Dilithium3
 from dice52 import (
+    KEY_LEN,
     PSK_LEN,
     ROLE_INITIATOR,
     ROLE_RESPONDER,
+    IDENTITY_PUBLIC_KEY_SIZE,
+    SIGNATURE_SIZE,
     SIG_CONTEXT_HANDSHAKE,
     HandshakeMessage,
+    IdentityPrivateKey,
     ParanoidConfig,
     Session,
     rand_bytes,
     generate_kem_keypair,
-    generate_signing_keypair,
+    generate_identity,
     generate_x25519_keypair,
     sign_prekeys,
     initiator_handshake,
@@ -29,6 +33,8 @@ from dice52 import (
     derive_initial_keys,
     init_chain_keys,
     ratchet_rk,
+    ratchet_confirm,
+    associated_data,
     ck_to_mk,
     derive_ko_commit_key,
     commit_entropy,
@@ -36,7 +42,10 @@ from dice52 import (
     derive_enhanced_ko,
     derive_resumption_psk,
 )
+from dice52.types import DEFAULT_MAX_MESSAGES_PER_EPOCH, VERSION, Header, Message, RatchetMessage
+from dice52.handshake import sign, verify
 from dice52.error import (
+    Dice52Error,
     DecryptionFailed,
     InvalidHandshakeSignature,
     InvalidRatchetSignature,
@@ -48,7 +57,7 @@ def new_test_party():
     """Generate one party's long-term identity key and prekeys."""
     kem_pub, kem_priv = generate_kem_keypair()
     ecdh_pub, ecdh_priv = generate_x25519_keypair()
-    id_pub, id_priv = generate_signing_keypair()
+    id_pub, id_priv = generate_identity()
     return SimpleNamespace(
         kem_pub=kem_pub,
         kem_priv=kem_priv,
@@ -145,6 +154,7 @@ def exchange(sender, receiver, plaintext):
 def test_send_receive():
     """Test basic send/receive."""
     alice, bob = create_test_sessions()
+    run_ko_enhancement(alice, bob)
 
     plaintext = b"Quantum-safe hello!"
     msg = alice.send(plaintext)
@@ -156,12 +166,50 @@ def test_send_receive():
 def test_multiple_messages():
     """Test multiple messages."""
     alice, bob = create_test_sessions()
+    run_ko_enhancement(alice, bob)
 
     for i in range(5):
         plaintext = f"Message {i}".encode()
         msg = alice.send(plaintext)
         decrypted = bob.receive(msg)
         assert decrypted == plaintext
+
+
+def test_forged_message_leaves_session_intact():
+    """
+    A message that fails authentication must leave the receiver as it was
+    (Section 11). Before, one forged message replaced the receiving chain key
+    and every later genuine message failed.
+    """
+    alice, bob = create_test_sessions()
+    run_ko_enhancement(alice, bob)
+    exchange(alice, bob, b"before the forgery")
+
+    limit = DEFAULT_MAX_MESSAGES_PER_EPOCH
+    for n in (1, 7, limit - 1, limit):
+        header = Header(version=VERSION, epoch=0, msg_num=n)
+        forged = Message(
+            header=base64.b64encode(header.to_json()).decode("ascii"),
+            body=base64.b64encode(rand_bytes(32)).decode("ascii"),
+        )
+        with pytest.raises(Dice52Error):
+            bob.receive(forged)
+
+    exchange(alice, bob, b"after the forgery")
+
+
+def test_receive_skips_lost_messages():
+    """Lost messages are stepped over and late ones are rejected (Sections 11, 14)."""
+    alice, bob = create_test_sessions()
+    run_ko_enhancement(alice, bob)
+
+    lost = alice.send(b"lost")
+    alice.send(b"also lost")
+    exchange(alice, bob, b"arrives")
+
+    with pytest.raises(Dice52Error):
+        bob.receive(lost)
+    exchange(alice, bob, b"next")
 
 
 def test_handshake_agreement():
@@ -223,11 +271,13 @@ def test_handshake_binds_identities():
     )
 
     # Eve signs the same handshake values as herself
-    th = transcript_hash(eve.id_pub, bob.id_pub, bob.kem_pub, bob.ecdh_pub, msg.kyber_ct, msg.ecdh_pub)
+    th = transcript_hash(
+        eve.id_pub.to_bytes(), bob.id_pub.to_bytes(), bob.kem_pub, bob.ecdh_pub, msg.kyber_ct, msg.ecdh_pub
+    )
     forged = HandshakeMessage(
         kyber_ct=msg.kyber_ct,
         ecdh_pub=msg.ecdh_pub,
-        sig=Dilithium3.sign(eve.id_priv, SIG_CONTEXT_HANDSHAKE + th),
+        sig=sign(eve.id_priv, SIG_CONTEXT_HANDSHAKE + th),
     )
 
     # Bob accepts it as a handshake from Eve, but derives a different secret
@@ -285,12 +335,60 @@ def test_session_with_psk():
 
 
 def test_session_with_mismatched_psk():
-    """Test that decryption fails when the two sides hold different PSKs."""
+    """
+    The commit-reveal runs under keys derived from Ko, so two parties that hold
+    different PSKs cannot complete it, and neither sends a message.
+    """
     alice, bob = create_test_sessions(rand_bytes(PSK_LEN), rand_bytes(PSK_LEN))
 
-    msg = alice.send(b"hello")
-    with pytest.raises(DecryptionFailed):
-        bob.receive(msg)
+    alice_commit = alice.ko_start_enhancement()
+    bob_commit = bob.ko_start_enhancement()
+    with pytest.raises(KoEnhancementError):
+        alice.ko_process_commit(bob_commit)
+    with pytest.raises(KoEnhancementError):
+        bob.ko_process_commit(alice_commit)
+    with pytest.raises(KoEnhancementError):
+        alice.send(b"hello")
+
+
+def test_send_requires_ko_enhancement():
+    """Section 7.1: no application message before the ordering key is enhanced."""
+    alice, bob = create_test_sessions()
+
+    with pytest.raises(KoEnhancementError):
+        alice.send(b"too early")
+    run_ko_enhancement(alice, bob)
+    exchange(alice, bob, b"after enhancement")
+    exchange(bob, alice, b"and back")
+
+
+def test_hybrid_signature_needs_both_halves():
+    """
+    A hybrid signature verifies only if both halves do (Section 3.2), so
+    holding one of a party's two signing keys is not enough to sign as it.
+    """
+    victim = new_test_party()
+    forger = new_test_party()
+    data = b"signed data"
+
+    sig = sign(victim.id_priv, data)
+    assert len(sig) == SIGNATURE_SIZE
+    assert len(victim.id_pub.to_bytes()) == IDENTITY_PUBLIC_KEY_SIZE
+    assert verify(victim.id_pub, data, sig)
+    assert not verify(victim.id_pub, b"other data", sig)
+
+    # One of the victim's two keys is not enough to sign as the victim
+    for half in (
+        IdentityPrivateKey(mldsa=forger.id_priv.mldsa, ed25519=victim.id_priv.ed25519),
+        IdentityPrivateKey(mldsa=victim.id_priv.mldsa, ed25519=forger.id_priv.ed25519),
+    ):
+        assert not verify(victim.id_pub, data, sign(half, data))
+
+    for i in (0, SIGNATURE_SIZE - 1):
+        bad = bytearray(sig)
+        bad[i] ^= 0x01
+        assert not verify(victim.id_pub, data, bytes(bad)), i
+    assert not verify(victim.id_pub, data, sig[:-1])
 
 
 def test_psk_survives_handshake_secret_compromise():
@@ -306,6 +404,7 @@ def test_psk_survives_handshake_secret_compromise():
     alice = new_test_session(a, b, ss_alice, psk, True)
     bob = new_test_session(b, a, ss_bob, psk, False)
     attacker = new_test_session(b, a, ss_bob, None, False)
+    run_ko_enhancement(alice, bob)
 
     msg = alice.send(b"secret")
     with pytest.raises(DecryptionFailed):
@@ -415,6 +514,48 @@ def test_ratchet():
     exchange(bob, alice, b"and back")
 
 
+def test_ratchet_response_is_authenticated():
+    """
+    A ratchet response is taken only while a ratchet message of our own is
+    unanswered, only with a valid key confirmation tag, and only once
+    (Section 12.4).
+    """
+    alice, bob = create_test_sessions()
+    run_ko_enhancement(alice, bob)
+
+    unsolicited = RatchetMessage(ct=rand_bytes(1088), ecdh_pub=rand_bytes(32), confirm=rand_bytes(KEY_LEN))
+    with pytest.raises(Dice52Error):
+        alice.finalize_ratchet(unsolicited)
+
+    ratchet_msg = alice.initiate_ratchet()
+
+    # While the ratchet is in progress, a response is taken only with the
+    # tag over the new keys, which needs the session's RK and Ko
+    forged = RatchetMessage(ct=rand_bytes(1088), ecdh_pub=rand_bytes(32), confirm=rand_bytes(KEY_LEN))
+    with pytest.raises(Dice52Error):
+        alice.finalize_ratchet(forged)
+
+    response = bob.respond_ratchet(ratchet_msg)
+    for altered in (
+        # Altered confirmation tag
+        RatchetMessage(ct=response.ct, ecdh_pub=response.ecdh_pub, confirm=rand_bytes(KEY_LEN)),
+        # Altered X25519 key
+        RatchetMessage(ct=response.ct, ecdh_pub=rand_bytes(32), confirm=response.confirm),
+        # No tag
+        RatchetMessage(ct=response.ct, ecdh_pub=response.ecdh_pub),
+    ):
+        with pytest.raises(Dice52Error):
+            alice.finalize_ratchet(altered)
+
+    # The rejected responses changed nothing: the genuine one still completes
+    alice.finalize_ratchet(response)
+    with pytest.raises(Dice52Error):
+        alice.finalize_ratchet(response)
+
+    assert (alice.epoch, bob.epoch) == (1, 1)
+    exchange(alice, bob, b"still in step")
+
+
 def test_ratchet_signature_bound_to_epoch():
     """Test that a ratchet message replayed in the next epoch is rejected."""
     alice, bob = create_test_sessions()
@@ -440,6 +581,8 @@ def test_paranoid_reenhancement():
 
     assert alice.needs_ko_reenhancement()
     assert bob.needs_ko_reenhancement()
+    with pytest.raises(KoEnhancementError):
+        alice.send(b"too early")
 
     alice_commit = alice.ko_start_reenhancement()
     bob_commit = bob.ko_start_reenhancement()
@@ -479,6 +622,7 @@ def test_resumption_psk():
 
     # The exported value seeds Ko of the next session
     next_alice, next_bob = create_test_sessions(psk_alice, psk_bob)
+    run_ko_enhancement(next_alice, next_bob)
     exchange(next_alice, next_bob, b"resumed")
 
 
@@ -493,9 +637,9 @@ def test_known_answer_vectors():
     ss_pq, ss_ecdh = fill(0x01, 32), fill(0x02, 32)
     kem_pub, ecdh_pub_r = fill(0x03, 1184), fill(0x04, 32)
     kyber_ct, ecdh_pub_i = fill(0x05, 1088), fill(0x06, 32)
-    id_i, id_r = fill(0x07, 1952), fill(0x08, 1952)
+    id_i, id_r = fill(0x07, IDENTITY_PUBLIC_KEY_SIZE), fill(0x08, IDENTITY_PUBLIC_KEY_SIZE)
     psk, r_i, r_r, ss_ratchet = fill(0x09, 32), fill(0x0a, 32), fill(0x0b, 32), fill(0x0c, 32)
-    session_id, epoch, n, dir_byte = 0x01020304, 0, 5, 0
+    session_id, epoch, n, dir_byte = 0x01020304, 0, 5, ROLE_INITIATOR
 
     kc = kem_context(kem_pub, ecdh_pub_r, kyber_ct, ecdh_pub_i)
     ss_hybrid = derive_hybrid_shared_secret(ss_pq, ss_ecdh, kc)
@@ -512,28 +656,31 @@ def test_known_answer_vectors():
     vectors = [
         ("kem_context", kc, "ebf6908a757a552d616be2e7a33dd685e37d347bc733b73c45c3b893943a854e"),
         ("ss_hybrid", ss_hybrid, "2f91202633235a49ca23eb2573ddd53daaf53cab6e619d5a7696841a2466d5ad"),
-        ("transcript_hash", th, "7d2375c84fe7e2dc16e72cc3bd2e8700ea54068fad44f93644c0cfecd6cb5a62"),
-        ("ss0", ss0, "8637c9c8e62e38ae3a5921ed7531c0d6d636dd3adb34ee6e3185874f2dd595e5"),
-        ("rk", rk, "9d9ba28038cf316f43d98b1e1ca2efb2deb92f154dd6fc96b5470a7155070280"),
-        ("ko_no_psk", ko_no_psk, "33b2a45433f617f8d5756bef80236d75093e00ec5c9dd944b3d94e1ef197595f"),
-        ("ko", ko, "c97ef8b6197ef667e239417b0591f60f2629d866ef361d5d65a0c5fc7121a5ca"),
-        ("cks", cks, "3661a6af9baac21464ce846fb4fedd5e4fe04418abd7c06fbafa1eab00793463"),
-        ("ckr", ckr, "ce07c169720a0c584383b734aaadb85822a11ed0dcf8b6d85c0227c5a16d0207"),
-        ("ck_next", ck_next, "a26e208c3ac69bcfa62e610e7e3a9756e2b0a2b6490106cdb4a1d9e603097db9"),
-        ("mk", mk, "7aac00baba8867704cd1194c941b55d98541d0ff824a73b7c2c100b82e242ff0"),
+        ("transcript_hash", th, "dc19854570d443d4640e113e9f6d82162f0d8e2a91ab9e73398b9f79346d047b"),
+        ("ss0", ss0, "276fde9578d5fc682ad0d2a718a9d9de31df8ac49cadc35c633037ce4916328f"),
+        ("rk", rk, "67e288ca554f24a93fc00ca8de46464b5d073847ef8ac608886dd36df2c18915"),
+        ("ko_no_psk", ko_no_psk, "767ae26e0fa0f1521e47881a432e84ec1c7e2e39e366fc91a73d7d161253fcf5"),
+        ("ko", ko, "cdcf880089e3ba4474cb31d8c0a9cafecd4305a36df0863bb29e6bb7a4f57095"),
+        ("cks", cks, "66a92507bab110fd0b3c202f2c5fb63934561f11b93b19933bc71620bfd44cc9"),
+        ("ckr", ckr, "786123816c9ec3f47b84e81559c667199fb9f82e2d48850def487e98400ee136"),
+        ("associated_data", associated_data(epoch, n, dir_byte), "030000000000000000000000000000000501"),
+        ("ck_next", ck_next, "bb10ed44318760afe18f478d8202e9c93d14f0b0d98212cad7a3aebcd435f4a4"),
+        ("mk", mk, "1cef43405771368fcfe124e98a8b002c4857e8e79ae915014fb063ac903aabfd"),
         ("tk_initiator", derive_ko_commit_key(rk, ko, ROLE_INITIATOR, epoch),
-         "986117955a708048077101dfe7cc9b6707c532cdea7b287315455ac13b29eaad"),
+         "a18c68adc59ecfce7a3d928f6b8c948ab4ec883dc1280e1215176fe38a1929a5"),
         ("tk_responder", derive_ko_commit_key(rk, ko, ROLE_RESPONDER, epoch),
-         "5b81cd6939f44d6a578287b513cc238985bd7211e10a28b92eb11bc963ff5c13"),
+         "0fef373853f95036971163f68f08f59cb7a45e4cc52181e36c8718fb1bd904c2"),
         ("commit_initiator", commit_entropy(session_id, ROLE_INITIATOR, epoch, r_i),
          "d36f44eb6cf083f091f53c55cf46cb810a1d1784cfd835d8d2de29afa8dae226"),
-        ("ko_enhanced", ko_enhanced, "4ca992f8c43d2a392bff9a84293ae909f3fd321864d50b27e496f53574fa173f"),
-        ("rk_ratchet", rk_ratchet, "6bfdccd72f835148db1f721d3aa7d956138de0df4d66cef82c99150bd0209f48"),
-        ("ko_ratchet", ko_ratchet, "0c6f74f915634c9ba40146f9a2a7f9feaefa55decbece2c89d5c5d0337555a1b"),
+        ("ko_enhanced", ko_enhanced, "819b2fb48dcf3344c7e2f2fb30f998817ae172286b07219b38a040f6f3b9ffee"),
+        ("rk_ratchet", rk_ratchet, "54d7aaadf047ee4d97a47469e285ab76903958f3744f748a0d8b8d61ee30b8f3"),
+        ("ko_ratchet", ko_ratchet, "077867b7c0371fcdeadfde56f4896253e85d971078811ef880a5ffe70ddba04a"),
+        ("ratchet_confirm", ratchet_confirm(rk_ratchet, ko_ratchet),
+         "11d4d96364d1a7689f2581b8e7e433a499eb934fc2acb78282fbf01a1ebb3e11"),
         ("resumption_psk", derive_resumption_psk(rk_ratchet, ko_ratchet),
-         "168daa8f5f91ae0e607919f3dbacc7c2604e85a926a0ce457ac2ef1bf0d315cf"),
+         "e1935b0830a596b6b4d6c75b434c5e2ae163e140caac06ba5d339b7368b717bc"),
     ]
-    assert len(vectors) == 18
+    assert len(vectors) == 20
     for name, got, want in vectors:
         assert got.hex() == want, name
 

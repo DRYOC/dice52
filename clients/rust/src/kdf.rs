@@ -11,7 +11,7 @@ use crate::error::{Dice52Error, Result};
 use crate::types::{
     CKR_INFO, CKS_INFO, HANDSHAKE_SS_INFO, HYBRID_SS_INFO, KEM_CONTEXT_INFO, KEY_LEN,
     KO_COMMIT_KEY_INFO, KO_COMMIT_PREFIX, KO_ENHANCED_INFO, KO_INFO, MK_INFO, PSK_LEN,
-    RESUMPTION_PSK_INFO, RK_INFO, RK_RATCHET_INFO, TRANSCRIPT_INFO,
+    RATCHET_CONFIRM_INFO, RESUMPTION_PSK_INFO, RK_INFO, RK_RATCHET_INFO, TRANSCRIPT_INFO, VERSION,
 };
 
 /// Derives a key using HKDF-SHA256 with no salt (Section 3.3)
@@ -89,8 +89,8 @@ pub fn derive_hybrid_shared_secret(
 /// TH = SHA-256("Dice52-Transcript" || IK_i || IK_r || KEMPub_r || ECDHPub_r || CT_pq || ECDHPub_i)
 ///
 /// # Arguments
-/// * `id_pub_initiator` - Initiator's Dilithium public key
-/// * `id_pub_responder` - Responder's Dilithium public key
+/// * `id_pub_initiator` - Initiator's identity public key (IK)
+/// * `id_pub_responder` - Responder's identity public key (IK)
 /// * `kem_pub_responder` - Responder's Kyber public key
 /// * `ecdh_pub_responder` - Responder's X25519 public key
 /// * `kyber_ct` - Kyber ciphertext
@@ -208,6 +208,42 @@ pub fn ratchet_rk(old_rk: &[u8], ss: &[u8], ko: &[u8]) -> [u8; KEY_LEN] {
     hkdf_expand_with_salt(&combined, ko, RK_RATCHET_INFO)
 }
 
+/// Derives the tag that proves the responder of a ratchet holds the new keys
+/// (Section 12.5). The initiator checks it before it replaces its own keys, so
+/// a response from anyone else changes nothing.
+///
+/// Confirm = HKDF(IKM = RK', salt = Ko', "Dice52-Ratchet-Confirm")
+///
+/// # Arguments
+/// * `new_rk` - Root key after the ratchet
+/// * `new_ko` - Ko value after the ratchet
+///
+/// # Returns
+/// Key confirmation tag
+pub fn ratchet_confirm(new_rk: &[u8], new_ko: &[u8]) -> [u8; KEY_LEN] {
+    hkdf_expand_with_salt(new_rk, new_ko, RATCHET_CONFIRM_INFO)
+}
+
+/// Encodes the AEAD associated data of a message (Section 10.1)
+///
+/// AD = Version || Epoch || MessageNumber || dir
+///
+/// # Arguments
+/// * `epoch` - Epoch number
+/// * `n` - Message number
+/// * `dir` - Role byte of the sender. A receiver passes its peer's role and
+///   never takes it from the message.
+///
+/// # Returns
+/// Associated data (18 bytes)
+pub fn associated_data(epoch: u64, n: u64, dir: u8) -> Vec<u8> {
+    let mut ad = vec![VERSION];
+    ad.extend_from_slice(&epoch.to_be_bytes());
+    ad.extend_from_slice(&n.to_be_bytes());
+    ad.push(dir);
+    ad
+}
+
 /// Derives the next chain key and a direction-bound message key (Section 9)
 ///
 /// CK_next || MK = HKDF(IKM = CK, salt = Ko, "Dice52-MK" || dir || n)
@@ -216,7 +252,7 @@ pub fn ratchet_rk(old_rk: &[u8], ss: &[u8], ko: &[u8]) -> [u8; KEY_LEN] {
 /// * `ck` - Current chain key
 /// * `ko` - Ko value
 /// * `n` - Message number
-/// * `dir` - Direction byte
+/// * `dir` - Role byte of the sender
 ///
 /// # Returns
 /// Tuple of (next_chain_key, message_key)
@@ -300,7 +336,7 @@ pub fn verify_commit(session_id: u32, role: u8, epoch: u64, entropy: &[u8], comm
 }
 
 /// Constant-time equality comparison
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -346,7 +382,7 @@ pub fn derive_resumption_psk(rk: &[u8], ko: &[u8]) -> [u8; KEY_LEN] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ROLE_INITIATOR, ROLE_RESPONDER};
+    use crate::types::{IDENTITY_PUBLIC_KEY_SIZE, ROLE_INITIATOR, ROLE_RESPONDER};
 
     #[test]
     fn test_derive_initial_keys() {
@@ -492,9 +528,12 @@ mod tests {
         let (ss_pq, ss_ecdh) = ([0x01u8; 32], [0x02u8; 32]);
         let (kem_pub, ecdh_pub_r) = ([0x03u8; 1184], [0x04u8; 32]);
         let (kyber_ct, ecdh_pub_i) = ([0x05u8; 1088], [0x06u8; 32]);
-        let (id_i, id_r) = ([0x07u8; 1952], [0x08u8; 1952]);
+        let (id_i, id_r) = (
+            [0x07u8; IDENTITY_PUBLIC_KEY_SIZE],
+            [0x08u8; IDENTITY_PUBLIC_KEY_SIZE],
+        );
         let (psk, r_i, r_r, ss_ratchet) = ([0x09u8; 32], [0x0au8; 32], [0x0bu8; 32], [0x0cu8; 32]);
-        let (session_id, epoch, n, dir) = (0x01020304u32, 0u64, 5u64, 0u8);
+        let (session_id, epoch, n, dir) = (0x01020304u32, 0u64, 5u64, ROLE_INITIATOR);
 
         let kc = kem_context(&kem_pub, &ecdh_pub_r, &kyber_ct, &ecdh_pub_i);
         check(
@@ -514,68 +553,74 @@ mod tests {
         check(
             "transcript_hash",
             &th,
-            "7d2375c84fe7e2dc16e72cc3bd2e8700ea54068fad44f93644c0cfecd6cb5a62",
+            "dc19854570d443d4640e113e9f6d82162f0d8e2a91ab9e73398b9f79346d047b",
         );
 
         let ss0 = derive_handshake_secret(&ss_hybrid, &th);
         check(
             "ss0",
             &ss0,
-            "8637c9c8e62e38ae3a5921ed7531c0d6d636dd3adb34ee6e3185874f2dd595e5",
+            "276fde9578d5fc682ad0d2a718a9d9de31df8ac49cadc35c633037ce4916328f",
         );
 
         let (rk, ko_no_psk) = derive_initial_keys(&ss0, None).unwrap();
         check(
             "rk",
             &rk,
-            "9d9ba28038cf316f43d98b1e1ca2efb2deb92f154dd6fc96b5470a7155070280",
+            "67e288ca554f24a93fc00ca8de46464b5d073847ef8ac608886dd36df2c18915",
         );
         check(
             "ko_no_psk",
             &ko_no_psk,
-            "33b2a45433f617f8d5756bef80236d75093e00ec5c9dd944b3d94e1ef197595f",
+            "767ae26e0fa0f1521e47881a432e84ec1c7e2e39e366fc91a73d7d161253fcf5",
         );
 
         let (_, ko) = derive_initial_keys(&ss0, Some(&psk)).unwrap();
         check(
             "ko",
             &ko,
-            "c97ef8b6197ef667e239417b0591f60f2629d866ef361d5d65a0c5fc7121a5ca",
+            "cdcf880089e3ba4474cb31d8c0a9cafecd4305a36df0863bb29e6bb7a4f57095",
         );
 
         let (cks, ckr) = init_chain_keys(&rk, &ko);
         check(
             "cks",
             &cks,
-            "3661a6af9baac21464ce846fb4fedd5e4fe04418abd7c06fbafa1eab00793463",
+            "66a92507bab110fd0b3c202f2c5fb63934561f11b93b19933bc71620bfd44cc9",
         );
         check(
             "ckr",
             &ckr,
-            "ce07c169720a0c584383b734aaadb85822a11ed0dcf8b6d85c0227c5a16d0207",
+            "786123816c9ec3f47b84e81559c667199fb9f82e2d48850def487e98400ee136",
+        );
+
+        check(
+            "associated_data",
+            &associated_data(epoch, n, dir),
+            "030000000000000000000000000000000501",
         );
 
         let (ck_next, mk) = ck_to_mk(&cks, &ko, n, dir);
         check(
             "ck_next",
             &ck_next,
-            "a26e208c3ac69bcfa62e610e7e3a9756e2b0a2b6490106cdb4a1d9e603097db9",
+            "bb10ed44318760afe18f478d8202e9c93d14f0b0d98212cad7a3aebcd435f4a4",
         );
         check(
             "mk",
             &mk,
-            "7aac00baba8867704cd1194c941b55d98541d0ff824a73b7c2c100b82e242ff0",
+            "1cef43405771368fcfe124e98a8b002c4857e8e79ae915014fb063ac903aabfd",
         );
 
         check(
             "tk_initiator",
             &derive_ko_commit_key(&rk, &ko, ROLE_INITIATOR, epoch),
-            "986117955a708048077101dfe7cc9b6707c532cdea7b287315455ac13b29eaad",
+            "a18c68adc59ecfce7a3d928f6b8c948ab4ec883dc1280e1215176fe38a1929a5",
         );
         check(
             "tk_responder",
             &derive_ko_commit_key(&rk, &ko, ROLE_RESPONDER, epoch),
-            "5b81cd6939f44d6a578287b513cc238985bd7211e10a28b92eb11bc963ff5c13",
+            "0fef373853f95036971163f68f08f59cb7a45e4cc52181e36c8718fb1bd904c2",
         );
         check(
             "commit_initiator",
@@ -587,27 +632,32 @@ mod tests {
         check(
             "ko_enhanced",
             &ko_enhanced,
-            "4ca992f8c43d2a392bff9a84293ae909f3fd321864d50b27e496f53574fa173f",
+            "819b2fb48dcf3344c7e2f2fb30f998817ae172286b07219b38a040f6f3b9ffee",
         );
 
         let rk_ratchet = ratchet_rk(&rk, &ss_ratchet, &ko_enhanced);
         check(
             "rk_ratchet",
             &rk_ratchet,
-            "6bfdccd72f835148db1f721d3aa7d956138de0df4d66cef82c99150bd0209f48",
+            "54d7aaadf047ee4d97a47469e285ab76903958f3744f748a0d8b8d61ee30b8f3",
         );
 
         let ko_ratchet = derive_ko(&rk_ratchet, &ko_enhanced);
         check(
             "ko_ratchet",
             &ko_ratchet,
-            "0c6f74f915634c9ba40146f9a2a7f9feaefa55decbece2c89d5c5d0337555a1b",
+            "077867b7c0371fcdeadfde56f4896253e85d971078811ef880a5ffe70ddba04a",
         );
 
         check(
+            "ratchet_confirm",
+            &ratchet_confirm(&rk_ratchet, &ko_ratchet),
+            "11d4d96364d1a7689f2581b8e7e433a499eb934fc2acb78282fbf01a1ebb3e11",
+        );
+        check(
             "resumption_psk",
             &derive_resumption_psk(&rk_ratchet, &ko_ratchet),
-            "168daa8f5f91ae0e607919f3dbacc7c2604e85a926a0ce457ac2ef1bf0d315cf",
+            "e1935b0830a596b6b4d6c75b434c5e2ae163e140caac06ba5d339b7368b717bc",
         );
     }
 }

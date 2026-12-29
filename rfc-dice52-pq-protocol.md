@@ -1,6 +1,6 @@
 # Dice52-PQ Ratchet Protocol Specification
 
-### Version 2 (Draft)
+### Version 3 (Draft)
 
 ## Status of This Memo
 
@@ -30,12 +30,14 @@ Dice52-PQ is a **post-quantum authenticated ratcheting secure messaging protocol
 Dice52-PQ combines:
 
 * **Hybrid KEM** using **ML-KEM-768 (Kyber)** + **X25519** for key establishment and ratcheting
-* **ML-DSA-65 (Dilithium mode3)** for authentication
+* A **hybrid signature** using **ML-DSA-65 (Dilithium mode3)** + **Ed25519** for authentication
 * **HKDF-SHA-256** for key derivation
 * **ChaCha20-Poly1305** for authenticated encryption
 * An optional **pre-shared key (PSK)** that seeds the ordering key
 
 The hybrid KEM construction ensures that the shared secret remains secure provided **at least one** of the component KEMs remains secure (Kyber for post-quantum resistance, X25519 for classical security).
+
+The hybrid signature gives authentication the same property. A signature is accepted only if both of its halves verify, so impersonating a party requires forging ML-DSA **and** Ed25519.
 
 Dice52-PQ is inspired by modern double-ratchet designs but introduces an **Ordering Key (`Ko`)**, which deterministically and secretly influences all key derivations. `Ko` is the HKDF salt of every derivation after the handshake. It is also the slot through which secrets that do not depend on the KEM enter the key schedule: a pre-shared key, a secret exported from an earlier session, and the commit-reveal contributions of both parties.
 
@@ -98,6 +100,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 | `Encapsulate()` | ML-KEM encapsulation            |
 | `Decapsulate()` | ML-KEM decapsulation            |
 | `X25519()`      | X25519 Diffie-Hellman function  |
+| `Sign()`, `Verify()` | Hybrid signature (Section 3.2) |
 | `SS_hybrid`     | Combined hybrid shared secret   |
 | `SS_pq`         | Post-quantum (Kyber) shared secret |
 | `SS_ecdh`       | Classical (X25519) shared secret   |
@@ -110,7 +113,7 @@ All byte concatenations are literal.
 
 `HKDF(IKM, info)` uses no salt. `HKDF(IKM = X, salt = S, info = I)` uses `S` as the HKDF salt.
 
-`SessionID` is encoded as 4 bytes, and epochs and message numbers as 8 bytes, all big-endian. Public keys and ciphertexts are hashed and signed in their standard byte encodings, which have fixed lengths.
+`SessionID` is encoded as 4 bytes, and epochs and message numbers as 8 bytes, all big-endian. The AEAD nonce is the one exception (Section 10.2). Public keys and ciphertexts are hashed and signed in their standard byte encodings, which have fixed lengths.
 
 ---
 
@@ -142,9 +145,30 @@ This construction ensures that:
 
 ### 3.2 Digital Signatures
 
-| Purpose            | Algorithm                   |
-| ------------------ | --------------------------- |
-| Digital Signatures | ML-DSA-65 (Dilithium mode3) |
+Dice52-PQ signs with a **hybrid signature** that combines a post-quantum and a classical algorithm:
+
+| Component | Algorithm | Purpose |
+| --------- | --------- | ------- |
+| Post-Quantum Signature | ML-DSA-65 (Dilithium mode3) | Quantum-resistant authentication |
+| Classical Signature    | Ed25519                     | Battle-tested classical security |
+
+An identity key is one key pair of each algorithm. Both halves sign the same message:
+
+```
+Sign(M)        = Sig_mldsa || Sig_ed25519
+                 where Sig_mldsa = Sign_mldsa(M) and Sig_ed25519 = Sign_ed25519(M)
+Verify(M, Sig) = Verify_mldsa(M, Sig_mldsa) AND Verify_ed25519(M, Sig_ed25519)
+IK             = MLDSAPub || Ed25519Pub
+```
+
+`Sig_ed25519` is the last 64 bytes of a signature and `Sig_mldsa` is everything before it. The length of `Sig_mldsa` is fixed by the ML-DSA parameter set: 3309 bytes for ML-DSA-65 as standardized in FIPS 204. A signature of any other total length MUST be rejected. `IK` is the encoding of an identity public key that enters the transcript hash (Section 6.4): the 1952-byte ML-DSA public key followed by the 32-byte Ed25519 public key.
+
+A verifier MUST check both halves and MUST reject the signature if either fails. A forger therefore has to break ML-DSA **and** Ed25519:
+
+* If Ed25519 is broken (e.g., by a quantum computer), ML-DSA protects authentication
+* If ML-DSA is broken (e.g., lattice attacks advance), Ed25519 protects authentication
+
+**Implementation note.** Each reference client takes the post-quantum signature from a library of its language, and these libraries implement different revisions of the algorithm: the Go and Python clients produce 3293-byte signatures (round 3 Dilithium3), the Rust and Java clients 3309-byte ones. A client cannot verify a signature of another length, so clients of the two groups cannot complete a handshake with each other. Whether two clients of the same group interoperate has not been tested. Aligning all clients on FIPS 204 is future work (Section 18.1).
 
 ### 3.3 Symmetric
 
@@ -169,10 +193,10 @@ These strings MUST be used when deriving the hybrid shared secret and its contex
 
 Each participant MUST possess:
 
-* A long-term **Dilithium private signing key**
-* A corresponding **Dilithium public verification key**
+* A long-term **hybrid signing key**: an ML-DSA-65 private key and an Ed25519 private key
+* The corresponding **hybrid verification key** `IK` (Section 3.2)
 
-These keys are **out-of-band authenticated** (e.g., PKI, QR code, manual fingerprint verification).
+These keys are **out-of-band authenticated** (e.g., PKI, QR code, manual fingerprint verification). The two halves of a verification key are authenticated together: a fingerprint MUST cover the whole of `IK`.
 
 The signature context string `"Dice52-PQ-Signature"`, followed by a purpose label, MUST be prepended to all signed data:
 
@@ -245,7 +269,7 @@ Alice holds Bob's identity key `IK_r`, his prekeys `KEMPub_r` and `ECDHPub_r`, a
    ```
    TH = SHA-256("Dice52-Transcript" || IK_i || IK_r || KEMPub_r || ECDHPub_r || CT_pq || ECDHPub)
    ```
-7. Sign the transcript hash with her Dilithium private key: `Sign("Dice52-PQ-Signature/handshake" || TH)`
+7. Sign the transcript hash with her identity key (Section 3.2): `Sign("Dice52-PQ-Signature/handshake" || TH)`
 8. Derive the handshake secret: `SS₀ = HKDF(SS_hybrid, "Dice52-Handshake-SS" || TH)`
 
 She sends:
@@ -254,7 +278,7 @@ She sends:
 HandshakeMessage {
     KyberCT       // Post-quantum ciphertext
     ECDHPub       // X25519 ephemeral public key (32 bytes)
-    DilithiumSig  // Signature over the transcript hash
+    Signature     // Hybrid signature over the transcript hash
 }
 ```
 
@@ -263,7 +287,7 @@ HandshakeMessage {
 Bob:
 
 1. Computes `TH` from Alice's identity key, his own identity key, his own prekeys, `KyberCT` and `ECDHPub`
-2. Verifies the Dilithium signature over `"Dice52-PQ-Signature/handshake" || TH` using Alice's public key
+2. Verifies the hybrid signature over `"Dice52-PQ-Signature/handshake" || TH` using Alice's identity key
 3. Decapsulates Kyber ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
 4. X25519 key agreement: `X25519(Bob_ECDHPriv, Alice_ECDHPub)` → `SS_ecdh`
 5. Derives `SS_hybrid` (Section 3.1) and the handshake secret: `SS₀ = HKDF(SS_hybrid, "Dice52-Handshake-SS" || TH)`
@@ -320,7 +344,8 @@ Without a PSK, `Ko` is a function of `SS₀` and offers no secrecy beyond the hy
 ### 7.1 Ko Enhancement Phase (Commit-Reveal)
 
 The Ko Enhancement Phase mixes fresh randomness from both parties into the ordering
-key. This phase MUST complete before any messages are sent.
+key. This phase MUST complete before any messages are sent: an implementation MUST
+refuse to send an application message until it has.
 
 #### 7.1.1 Purpose
 
@@ -400,7 +425,7 @@ When paranoid mode is enabled with `ko_reenhance_interval > 0`:
 
 1. After each ratchet, check if `(current_epoch - last_ko_enhanced_epoch) >= ko_reenhance_interval`
 2. If true, flag the session for Ko re-enhancement
-3. Before sending new messages, both parties MUST complete a new commit-reveal:
+3. Before sending new messages, both parties MUST complete a new commit-reveal. An implementation MUST refuse to send an application message while a re-enhancement is due:
 
 ```
 TK_role = HKDF(IKM = RK, salt = Ko, info = "Dice52-Ko-CommitKey" || role || Epoch)
@@ -476,6 +501,8 @@ CK_next || MK = HKDF(
 
 `dir` is one byte and `n` is 8 bytes, big-endian.
 
+`dir` is the role byte of the sender of the message (Section 7.1.2): `0x01` if the sender was the initiator of the handshake, `0x02` if it was the responder. A receiver uses the role of its peer. The role is fixed at the handshake; a ratchet swaps the chain keys but not the roles.
+
 * `MK` MUST be used exactly once
 * `CK` MUST be replaced by `CK_next`
 * `MK` MUST be erased after use
@@ -486,12 +513,15 @@ CK_next || MK = HKDF(
 
 ### 10.1 Associated Data
 
-The AEAD associated data MUST include:
+```
+AD = Version || Epoch || MessageNumber || dir
+```
 
-* Protocol version
-* Epoch number
-* Message number
-* Direction
+`Version` is one byte (`0x03`), `Epoch` and `MessageNumber` are 8 bytes each, big-endian, and `dir` is the role byte of the sender (Section 9): 18 bytes in all.
+
+The sender transmits the version, the epoch and the message number with the ciphertext. The receiver builds `AD` from the epoch and message number it received, its own protocol version and the role of its peer. It MUST NOT take `dir` from the message, and it MUST reject a message that announces another protocol version.
+
+`AD` is computed from these values, not from the bytes that carried them, so it does not depend on how a message is framed on the wire.
 
 ### 10.2 Nonce Construction
 
@@ -500,6 +530,8 @@ Nonce is 96 bits:
 ```
 nonce = SessionID || Epoch || MessageCounter
 ```
+
+Each field is 4 bytes, big-endian: `Epoch` and `MessageCounter` are reduced to their low 32 bits. A nonce is never repeated under one key, because every `MK` encrypts exactly one message.
 
 ### 10.3 Encryption
 
@@ -516,13 +548,16 @@ ciphertext = AEAD_Encrypt(
 
 ## 11. Message Decryption
 
-Upon receipt:
+Upon receipt of a message with epoch `e` and message number `n`:
 
-1. Verify epoch equality
-2. Reject replayed message numbers
-3. Derive `MK` using `CKr`
-4. Decrypt using AEAD
-5. On failure, discard message
+1. Reject the message if it announces a protocol version other than 3, or if `e` is not the session's `Epoch`
+2. Reject it if `n < Nr` (Section 14) or if `n` is at or above the epoch limit (Section 13)
+3. Take a copy of `CKr` and apply Section 9, with the role of the peer as `dir`, once for every message number from `Nr` to `n`. The last step yields `MK`; the keys of the numbers before `n` belong to messages that never arrived and MUST be erased unused.
+4. Decrypt using AEAD, with the associated data of Section 10.1
+5. On failure, discard the message. The session state MUST NOT change: `CKr` and `Nr` keep the values they had before step 3.
+6. On success, replace `CKr` with the chain key that follows `n` and set `Nr = n + 1`
+
+Everything a receiver does before step 4 is driven by a header that is not yet authenticated. Step 5 is what keeps an attacker who holds no key from disturbing the session: a forged message costs the receiver at most one pass over the chain, which step 2 bounds by the epoch limit, and leaves no trace. A receiver that replaced `CKr` or `Nr` before the AEAD accepted the message could be cut off from its peer by a single forged message.
 
 ---
 
@@ -549,7 +584,7 @@ Initiator:
 RatchetMessage {
     KyberPublicKey    // New Kyber public key
     ECDHPublicKey     // New X25519 public key (32 bytes)
-    DilithiumSignature
+    Signature         // Hybrid signature (Section 3.2)
 }
 ```
 
@@ -564,13 +599,15 @@ Responder:
 3. Kyber encapsulation: `Encapsulate(KyberPublicKey)` → `(CT_pq, SS_pq)`
 4. X25519 key agreement: `X25519(ECDHPriv_resp, ECDHPublicKey)` → `SS_ecdh`
 5. Derive hybrid shared secret `SSᵣ` (Section 3.1), with `KC` computed over the initiator's new public keys, `CT_pq` and the responder's ephemeral X25519 public key
-6. Updates keys
-7. Sends:
+6. Derives the new keys and the key confirmation tag `Confirm` (Section 12.5)
+7. Updates keys
+8. Sends:
 
 ```
 RatchetResponse {
     KyberCT           // Kyber ciphertext
     ECDHPublicKey     // Responder's X25519 public key (32 bytes)
+    Confirm           // Key confirmation tag (32 bytes)
 }
 ```
 
@@ -578,10 +615,17 @@ RatchetResponse {
 
 Initiator:
 
-1. Decapsulates Kyber ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
-2. X25519 key agreement: `X25519(ECDHPriv, Responder_ECDHPub)` → `SS_ecdh`
-3. Derive hybrid shared secret `SSᵣ` (Section 3.1), with the same `KC`
-4. Updates keys
+1. Rejects the response unless a ratchet message of its own is still unanswered
+2. Decapsulates Kyber ciphertext: `Decapsulate(CT_pq)` → `SS_pq`
+3. X25519 key agreement: `X25519(ECDHPriv, Responder_ECDHPub)` → `SS_ecdh`
+4. Derive hybrid shared secret `SSᵣ` (Section 3.1), with the same `KC`
+5. Derives the candidate keys `RK'` and `Ko'` and the tag `Confirm` (Section 12.5), without changing the session state
+6. Rejects the response if the tag it carries differs from `Confirm`. The comparison MUST be constant-time. The session state MUST NOT change and the ratchet message stays unanswered, so the genuine response can still be accepted.
+7. Updates keys
+
+The response carries no signature, and ML-KEM decapsulation accepts any ciphertext of the right length, so the shared secret alone proves nothing about who sent the response. The tag does: computing it takes `RK` and `Ko`, which only the two parties of the session hold. It also confirms that both parties derived the same keys.
+
+A party MUST accept at most one response per ratchet message it sent, and MUST discard a response that arrives at any other time without changing the session state. A ratchet message that is still unanswered when the party completes another ratchet is void.
 
 ### 12.5 Ratchet Key Update
 
@@ -590,13 +634,16 @@ Both sides compute:
 ```
 RK' = HKDF(IKM = RK || SSᵣ, salt = Ko, info = "Dice52-RK-Ratchet")
 Ko' = HKDF(IKM = RK', salt = Ko, info = "Dice52-Ko")
+Confirm = HKDF(IKM = RK', salt = Ko', info = "Dice52-Ratchet-Confirm")
 CKs, CKr = reinitialized from RK' and Ko' (Section 8)
 Epoch++
 Ns = 0
 Nr = 0
 ```
 
-Both derivations are keyed by the previous `Ko`. Entropy that entered through `Ko` (the PSK and the commit-reveal contributions) therefore carries into every later `RK` and `Ko`, and `Ko'` is not a function of `RK'` alone.
+Both key derivations are keyed by the previous `Ko`. Entropy that entered through `Ko` (the PSK and the commit-reveal contributions) therefore carries into every later `RK` and `Ko`, and `Ko'` is not a function of `RK'` alone.
+
+`Confirm` is the key confirmation tag of the ratchet response (Sections 12.3 and 12.4). It is derived under a label of its own, so sending it reveals nothing about the other keys.
 
 The party that initiated the ratchet sends on `CKs` and receives on `CKr`.
 
@@ -613,6 +660,8 @@ When exhausted:
 * A ratchet or new handshake MUST occur
 * Continued use without rekeying is forbidden
 
+Message numbers in an epoch therefore run from 0 to 32. A receiver MUST reject a message whose number is 33 or higher.
+
 This limit bounds cryptanalytic exposure.
 
 ---
@@ -622,6 +671,8 @@ This limit bounds cryptanalytic exposure.
 * Message numbers MUST be monotonically increasing
 * Messages with lower counters MUST be rejected
 * Epoch mismatches MUST be rejected
+
+A gap in the message numbers is not an error: the receiver steps its chain over the missing numbers (Section 11). The protocol therefore tolerates messages lost in transit, but not messages delivered out of order: a message that arrives after a later one has been accepted is rejected, and so is a message of an earlier epoch that arrives after a ratchet.
 
 ---
 
@@ -640,6 +691,8 @@ Dice52-PQ provides:
 | Hybrid Security                | Yes (secure unless both broken) |
 | Identity Binding               | Yes (no unknown key-share) |
 | Secrecy if the Hybrid KEM is Broken | Only with a pre-shared key (Section 7) |
+| Hybrid Authentication          | Yes (secure unless both ML-DSA and Ed25519 are broken) |
+| Authentication if Both Signature Schemes are Broken | No; a pre-shared key limits the damage (Section 16) |
 | Information-Theoretic Security | No     |
 
 ### 15.1 Hybrid KEM Security
@@ -659,14 +712,28 @@ Where `SS₁` and `SS₂` are independent shared secrets from different KEMs.
 
 The X25519 component adds nothing against an adversary able to break elliptic-curve discrete logarithms. Against that adversary the hybrid is as strong as Kyber alone, and protection that does not rest on Kyber comes from the pre-shared key (Section 7).
 
+### 15.2 Hybrid Signature Security
+
+The hybrid signature (Section 3.2) is unforgeable under the following assumptions:
+
+* **If Ed25519 is broken** (e.g., by a quantum computer): ML-DSA protects authentication
+* **If ML-DSA is broken** (e.g., lattice attacks advance): Ed25519 protects authentication
+* **Both must be broken** to sign in a party's name
+
+Both halves sign the same bytes, and every signed message starts with a Dice52 context string (Section 4), so neither half can be reused as a signature of another protocol message.
+
+As with X25519, the Ed25519 half adds nothing against an adversary able to break elliptic-curve discrete logarithms. Against that adversary authentication is as strong as ML-DSA alone.
+
 ---
 
 ## 16. Limitations
 
 * Without a pre-shared key, confidentiality depends on the hybrid KEM assumptions (ML-KEM + X25519) alone
-* Authentication depends on ML-DSA
+* Authentication depends on the hybrid signature (ML-DSA + Ed25519). An adversary who can forge both halves can impersonate either party. A pre-shared key limits the damage. An impersonator who does not hold it cannot derive `Ko`, reads nothing, and cannot complete the Ko Enhancement Phase (Section 7.1). Because no application message is sent before that phase completes, the impersonator never receives one.
+* An attacker in the path can always stop a session by discarding messages. Against an attacker who can only add messages, a forged application message or ratchet response is rejected and leaves the session state unchanged (Sections 11 and 12.4).
+* Messages lost in transit are tolerated; messages delivered out of order are not (Section 14)
 * The protocol does not specify how a pre-shared key is distributed or stored
-* Hybrid KEM increases message sizes (additional 32-byte X25519 public key per handshake/ratchet)
+* Hybrid KEM increases message sizes (additional 32-byte X25519 public key per handshake/ratchet), and the hybrid signature adds 64 bytes to every signature and 32 bytes to every identity key
 * No deniability guarantees
 * Implementations MUST use constant-time cryptography
 
@@ -682,7 +749,7 @@ It does not provide secrecy against a break of the KEM on its own (Section 7.1.1
 
 Implementations MUST:
 * Use cryptographically secure random number generators for entropy
-* Complete the enhancement phase before sending any application messages
+* Complete the enhancement phase before sending any application messages, and refuse to send one earlier
 * Abort the session if commit verification fails
 * Use constant-time comparison for commit verification
 * Use a separate temporary key for each direction and never encrypt two different messages under the same key and nonce
@@ -696,6 +763,7 @@ Implementations MUST:
 * NIST FIPS 204 — ML-DSA
 * RFC 5869 — HKDF
 * RFC 7748 — Elliptic Curves for Security (X25519)
+* RFC 8032 — Edwards-Curve Digital Signature Algorithm (EdDSA)
 * RFC 8439 — ChaCha20-Poly1305
 * RFC 8784 — Mixing Preshared Keys in the Internet Key Exchange Protocol Version 2 (IKEv2) for Post-quantum Security
 * Goldwasser, S. and Micali, S. (1982) — "Probabilistic Encryption & How To Play Mental Poker Keeping Secret All Partial Information," Proceedings of the 14th Annual ACM Symposium on Theory of Computing (STOC '82)
@@ -711,6 +779,8 @@ Dice52-PQ is an **experimental** post-quantum ratcheting protocol that explores 
 
 The hybrid KEM ensures that the shared secret remains secure provided at least one of the component KEMs remains secure. This follows the industry-standard approach used in TLS 1.3 hybrid modes, Signal PQ experiments, and OpenSSH PQ mode.
 
+Authentication is hybrid in the same way: a signature combines ML-DSA-65 with Ed25519 and is accepted only if both verify.
+
 The ordering key `Ko` is the salt of every derivation after the handshake. Seeded with a pre-shared key, it keeps the session secret even if the hybrid KEM is broken (Section 7). The Ko Enhancement Phase (Section 7.1) adds contribution fairness and key confirmation on top.
 
 ### 18.1 Future Work
@@ -722,6 +792,7 @@ For Dice52-PQ to mature beyond experimental status, the following would be requi
 * Independent cryptographic audit by qualified reviewers
 * Side-channel analysis and implementation hardening
 * Community review and feedback from CFRG or equivalent
+* All reference clients on the final FIPS 203 and FIPS 204 algorithms, checked by an interoperability test between the clients (Section 3.2)
 
 ### 18.2 Call for Review
 
@@ -743,37 +814,56 @@ These known-answer vectors cover the key schedule. Every client implementation c
 | `ecdh_pub_r` (recipient) | `fill(0x04, 32)` |
 | `kyber_ct` | `fill(0x05, 1088)` |
 | `ecdh_pub_i` (sender) | `fill(0x06, 32)` |
-| `id_i` (initiator identity key) | `fill(0x07, 1952)` |
-| `id_r` (responder identity key) | `fill(0x08, 1952)` |
+| `id_i` (initiator identity key `IK_i`) | `fill(0x07, 1984)` |
+| `id_r` (responder identity key `IK_r`) | `fill(0x08, 1984)` |
 | `psk` | `fill(0x09, 32)` |
 | `r_i`, `r_r` | `fill(0x0a, 32)`, `fill(0x0b, 32)` |
 | `ss_ratchet` | `fill(0x0c, 32)` |
-| `session_id`, `epoch`, `n`, `dir` | `0x01020304`, `0`, `5`, `0` |
+| `session_id`, `epoch`, `n`, `dir` | `0x01020304`, `0`, `5`, `0x01` (the initiator sends) |
 
 | Output | Derivation | Value (hex) |
 | ------ | ---------- | ----------- |
 | `kem_context` | Section 3.1 | `ebf6908a757a552d616be2e7a33dd685e37d347bc733b73c45c3b893943a854e` |
 | `ss_hybrid` | Section 3.1 | `2f91202633235a49ca23eb2573ddd53daaf53cab6e619d5a7696841a2466d5ad` |
-| `transcript_hash` | Section 6.4 | `7d2375c84fe7e2dc16e72cc3bd2e8700ea54068fad44f93644c0cfecd6cb5a62` |
-| `ss0` | Section 6.2 | `8637c9c8e62e38ae3a5921ed7531c0d6d636dd3adb34ee6e3185874f2dd595e5` |
-| `rk` | Section 7 | `9d9ba28038cf316f43d98b1e1ca2efb2deb92f154dd6fc96b5470a7155070280` |
-| `ko` without a PSK | Section 7 | `33b2a45433f617f8d5756bef80236d75093e00ec5c9dd944b3d94e1ef197595f` |
-| `ko` with `psk` | Section 7 | `c97ef8b6197ef667e239417b0591f60f2629d866ef361d5d65a0c5fc7121a5ca` |
-| `cks` (from `rk`, `ko` with `psk`) | Section 8 | `3661a6af9baac21464ce846fb4fedd5e4fe04418abd7c06fbafa1eab00793463` |
-| `ckr` | Section 8 | `ce07c169720a0c584383b734aaadb85822a11ed0dcf8b6d85c0227c5a16d0207` |
-| `ck_next` (from `cks`, `n`, `dir`) | Section 9 | `a26e208c3ac69bcfa62e610e7e3a9756e2b0a2b6490106cdb4a1d9e603097db9` |
-| `mk` | Section 9 | `7aac00baba8867704cd1194c941b55d98541d0ff824a73b7c2c100b82e242ff0` |
-| `tk` of the initiator | Section 7.1.2 | `986117955a708048077101dfe7cc9b6707c532cdea7b287315455ac13b29eaad` |
-| `tk` of the responder | Section 7.1.2 | `5b81cd6939f44d6a578287b513cc238985bd7211e10a28b92eb11bc963ff5c13` |
+| `transcript_hash` | Section 6.4 | `dc19854570d443d4640e113e9f6d82162f0d8e2a91ab9e73398b9f79346d047b` |
+| `ss0` | Section 6.2 | `276fde9578d5fc682ad0d2a718a9d9de31df8ac49cadc35c633037ce4916328f` |
+| `rk` | Section 7 | `67e288ca554f24a93fc00ca8de46464b5d073847ef8ac608886dd36df2c18915` |
+| `ko` without a PSK | Section 7 | `767ae26e0fa0f1521e47881a432e84ec1c7e2e39e366fc91a73d7d161253fcf5` |
+| `ko` with `psk` | Section 7 | `cdcf880089e3ba4474cb31d8c0a9cafecd4305a36df0863bb29e6bb7a4f57095` |
+| `cks` (from `rk`, `ko` with `psk`) | Section 8 | `66a92507bab110fd0b3c202f2c5fb63934561f11b93b19933bc71620bfd44cc9` |
+| `ckr` | Section 8 | `786123816c9ec3f47b84e81559c667199fb9f82e2d48850def487e98400ee136` |
+| `ad` (from `epoch`, `n`, `dir`) | Section 10.1 | `030000000000000000000000000000000501` |
+| `ck_next` (from `cks`, `n`, `dir`) | Section 9 | `bb10ed44318760afe18f478d8202e9c93d14f0b0d98212cad7a3aebcd435f4a4` |
+| `mk` | Section 9 | `1cef43405771368fcfe124e98a8b002c4857e8e79ae915014fb063ac903aabfd` |
+| `tk` of the initiator | Section 7.1.2 | `a18c68adc59ecfce7a3d928f6b8c948ab4ec883dc1280e1215176fe38a1929a5` |
+| `tk` of the responder | Section 7.1.2 | `0fef373853f95036971163f68f08f59cb7a45e4cc52181e36c8718fb1bd904c2` |
 | `commit` of the initiator over `r_i` | Section 7.1.2 | `d36f44eb6cf083f091f53c55cf46cb810a1d1784cfd835d8d2de29afa8dae226` |
-| `ko_enhanced` | Section 7.1.4 | `4ca992f8c43d2a392bff9a84293ae909f3fd321864d50b27e496f53574fa173f` |
-| `rk_ratchet` (from `rk`, `ss_ratchet`, `ko_enhanced`) | Section 12.5 | `6bfdccd72f835148db1f721d3aa7d956138de0df4d66cef82c99150bd0209f48` |
-| `ko_ratchet` | Section 12.5 | `0c6f74f915634c9ba40146f9a2a7f9feaefa55decbece2c89d5c5d0337555a1b` |
-| `resumption_psk` (from `rk_ratchet`, `ko_ratchet`) | Section 7.3 | `168daa8f5f91ae0e607919f3dbacc7c2604e85a926a0ce457ac2ef1bf0d315cf` |
+| `ko_enhanced` | Section 7.1.4 | `819b2fb48dcf3344c7e2f2fb30f998817ae172286b07219b38a040f6f3b9ffee` |
+| `rk_ratchet` (from `rk`, `ss_ratchet`, `ko_enhanced`) | Section 12.5 | `54d7aaadf047ee4d97a47469e285ab76903958f3744f748a0d8b8d61ee30b8f3` |
+| `ko_ratchet` | Section 12.5 | `077867b7c0371fcdeadfde56f4896253e85d971078811ef880a5ffe70ddba04a` |
+| `ratchet_confirm` (from `rk_ratchet`, `ko_ratchet`) | Section 12.5 | `11d4d96364d1a7689f2581b8e7e433a499eb934fc2acb78282fbf01a1ebb3e11` |
+| `resumption_psk` (from `rk_ratchet`, `ko_ratchet`) | Section 7.3 | `e1935b0830a596b6b4d6c75b434c5e2ae163e140caac06ba5d339b7368b717bc` |
 
 ---
 
-## Appendix B. Changes from Version 1
+## Appendix B. Changes from Earlier Versions
+
+### B.1 Version 2 to Version 3
+
+Version 3 is not wire-compatible with Version 2.
+
+| Area | Version 2 | Version 3 |
+| ---- | --------- | --------- |
+| Signatures | ML-DSA-65 alone | Hybrid: ML-DSA-65 and Ed25519, and both must verify (Section 3.2) |
+| Identity key in the transcript hash | ML-DSA public key | `MLDSAPub || Ed25519Pub` (Section 3.2) |
+| Ratchet response | Not authenticated | Carries a key confirmation tag; accepted once, only while a ratchet is pending, and only if the tag matches (Section 12.4) |
+| `dir` in the message key | Not specified; `0x00` in both directions | Role byte of the sender (Section 9) |
+| Associated data | Fields listed, encoding not specified | `Version || Epoch || MessageNumber || dir` (Section 10.1) |
+| Receiving | Order of the steps not specified; gaps in the message numbers not handled | State changes only after the AEAD accepts the message; lost messages are stepped over; numbers of 33 and above are rejected (Sections 11, 13, 14) |
+| Ko Enhancement before the first message | Required of the parties | Sending is refused until it completes (Section 7.1) |
+| Nonce | Layout not stated | Three 4-byte fields (Section 10.2) |
+
+### B.2 Version 1 to Version 2
 
 Version 2 is not wire-compatible with Version 1.
 

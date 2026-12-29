@@ -1,6 +1,6 @@
 [package]
 name = "dice52"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Quantum-safe ratchet protocol using ML-KEM (Kyber) and ML-DSA (Dilithium)"
 license = "MIT"
@@ -21,8 +21,9 @@ pqcrypto-kyber = "0.8"
 pqcrypto-dilithium = "0.5"
 pqcrypto-traits = "0.3"
 
-# Classical cryptography (X25519 for hybrid KEM)
+# Classical cryptography (X25519 for hybrid KEM, Ed25519 for hybrid signatures)
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = "2.1"
 
 # Symmetric cryptography
 chacha20poly1305 = "0.10"

@@ -9,7 +9,7 @@ A Java implementation of the Dice52-PQ post-quantum ratcheting protocol.
 
 ## Dependencies
 
-- Bouncy Castle (for ML-KEM/Kyber, ML-DSA/Dilithium, ChaCha20-Poly1305, HKDF)
+- Bouncy Castle (for ML-KEM/Kyber, ML-DSA/Dilithium, Ed25519, ChaCha20-Poly1305, HKDF)
 - Gson (for JSON serialization)
 - JUnit 5 (for testing)
 
@@ -49,8 +49,14 @@ import io.dice52.*;
 // Generate key pairs
 byte[][] kemKeysA = Handshake.generateKemKeypair();
 byte[][] kemKeysB = Handshake.generateKemKeypair();
-byte[][] idKeysA = Handshake.generateSigningKeypair();
-byte[][] idKeysB = Handshake.generateSigningKeypair();
+
+// Identity keys are hybrid (Dilithium3 + Ed25519): a signature needs both halves to verify
+AsymmetricCipherKeyPair idKeysA = Handshake.generateIdentity();
+Types.IdentityPublicKey idPubA = (Types.IdentityPublicKey) idKeysA.getPublic();
+Types.IdentityPrivateKey idPrivA = (Types.IdentityPrivateKey) idKeysA.getPrivate();
+AsymmetricCipherKeyPair idKeysB = Handshake.generateIdentity();
+Types.IdentityPublicKey idPubB = (Types.IdentityPublicKey) idKeysB.getPublic();
+Types.IdentityPrivateKey idPrivB = (Types.IdentityPrivateKey) idKeysB.getPrivate();
 
 // Key exchange
 byte[][] encapResult = Handshake.initiatorEncapsulate(kemKeysB[0]);
@@ -74,9 +80,9 @@ Session alice = new Session(
     chainKeysAlice[1],    // ckr
     kemKeysA[0],          // kemPub
     kemKeysA[1],          // kemPriv
-    idKeysA[0],           // idPub
-    idKeysA[1],           // idPriv
-    idKeysB[0],           // peerId
+    idPubA,               // idPub
+    idPrivA,              // idPriv
+    idPubB,               // peerId
     true                  // isInitiator
 );
 
@@ -88,11 +94,20 @@ Session bob = new Session(
     chainKeysBob[0],      // Swapped!
     kemKeysB[0],
     kemKeysB[1],
-    idKeysB[0],
-    idKeysB[1],
-    idKeysA[0],
+    idPubB,
+    idPrivB,
+    idPubA,
     false
 );
+
+// Ko enhancement (commit-reveal) must complete before the first message:
+// send refuses until it has
+Types.KoCommitMessage aliceCommit = alice.koStartEnhancement();
+Types.KoCommitMessage bobCommit = bob.koStartEnhancement();
+Types.KoRevealMessage aliceReveal = alice.koProcessCommit(bobCommit);
+Types.KoRevealMessage bobReveal = bob.koProcessCommit(aliceCommit);
+alice.koFinalize(bobReveal);
+bob.koFinalize(aliceReveal);
 
 // Send messages
 Types.Message msg = alice.send("Hello, quantum-safe world!".getBytes());

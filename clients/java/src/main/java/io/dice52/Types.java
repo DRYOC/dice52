@@ -2,6 +2,11 @@ package io.dice52;
 
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
+import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.pqc.crypto.crystals.dilithium.DilithiumPrivateKeyParameters;
+import org.bouncycastle.pqc.crypto.crystals.dilithium.DilithiumPublicKeyParameters;
 
 import java.nio.charset.StandardCharsets;
 
@@ -45,6 +50,44 @@ public class Types {
     }
 
     /**
+     * A party's long-term hybrid verification key (Section 4). It is a Bouncy
+     * Castle key parameter, so an identity key pair is an
+     * AsymmetricCipherKeyPair like the other key pairs.
+     */
+    public static class IdentityPublicKey extends AsymmetricKeyParameter {
+        public final DilithiumPublicKeyParameters mldsa;
+        public final Ed25519PublicKeyParameters ed25519;
+
+        public IdentityPublicKey(DilithiumPublicKeyParameters mldsa, Ed25519PublicKeyParameters ed25519) {
+            super(false);
+            this.mldsa = mldsa;
+            this.ed25519 = ed25519;
+        }
+
+        /**
+         * The encoding that is hashed into the handshake transcript:
+         * IK = MLDSA_pub || Ed25519_pub (Section 3.2)
+         */
+        public byte[] getEncoded() {
+            return Kdf.concat(mldsa.getEncoded(), ed25519.getEncoded());
+        }
+    }
+
+    /**
+     * A party's long-term hybrid signing key (Section 4).
+     */
+    public static class IdentityPrivateKey extends AsymmetricKeyParameter {
+        public final DilithiumPrivateKeyParameters mldsa;
+        public final Ed25519PrivateKeyParameters ed25519;
+
+        public IdentityPrivateKey(DilithiumPrivateKeyParameters mldsa, Ed25519PrivateKeyParameters ed25519) {
+            super(true);
+            this.mldsa = mldsa;
+            this.ed25519 = ed25519;
+        }
+    }
+
+    /**
      * Handshake message for initial key exchange (Section 6.2).
      * Now includes X25519 public key for hybrid KEM.
      */
@@ -79,22 +122,25 @@ public class Types {
     public static class RatchetMessage {
         public byte[] pubKey; // New KEM public key (for initiator)
         public byte[] ecdhPub; // X25519 public key (32 bytes)
-        public byte[] sig; // Dilithium signature over sessionId || epoch || pubKey || ecdhPub
+        public byte[] sig; // Signature over sessionId || epoch || pubKey || ecdhPub
         public byte[] ct; // KEM ciphertext (for responder)
+        public byte[] confirm; // Key confirmation tag over the new keys (for responder)
 
         public RatchetMessage() {
         }
 
-        public RatchetMessage(byte[] pubKey, byte[] ecdhPub, byte[] sig, byte[] ct) {
+        public RatchetMessage(byte[] pubKey, byte[] ecdhPub, byte[] sig, byte[] ct, byte[] confirm) {
             this.pubKey = pubKey;
             this.ecdhPub = ecdhPub;
             this.sig = sig;
             this.ct = ct;
+            this.confirm = confirm;
         }
     }
 
     /**
-     * Header includes all AD fields required by Section 11.1.
+     * Header carries the public fields of a message. The associated data is
+     * built from them and from the sender's role (Section 10.1).
      */
     public static class Header {
         @SerializedName("v")
@@ -103,17 +149,14 @@ public class Types {
         public long epoch;
         @SerializedName("n")
         public long msgNum;
-        @SerializedName("d")
-        public String direction;
 
         public Header() {
         }
 
-        public Header(int version, long epoch, long msgNum, String direction) {
+        public Header(int version, long epoch, long msgNum) {
             this.version = version;
             this.epoch = epoch;
             this.msgNum = msgNum;
-            this.direction = direction;
         }
 
         public byte[] toJson() {

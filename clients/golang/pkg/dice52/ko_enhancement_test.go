@@ -2,11 +2,9 @@ package dice52
 
 import (
 	"bytes"
-	"crypto/rand"
 	"testing"
 
 	"github.com/cloudflare/circl/kem/kyber/kyber768"
-	"github.com/cloudflare/circl/sign/dilithium/mode3"
 )
 
 // testParty holds one party's long-term identity key and prekeys
@@ -15,8 +13,8 @@ type testParty struct {
 	kemPriv  *kyber768.PrivateKey
 	ecdhPub  []byte
 	ecdhPriv []byte
-	idPub    *mode3.PublicKey
-	idPriv   *mode3.PrivateKey
+	idPub    *IdentityPublicKey
+	idPriv   *IdentityPrivateKey
 }
 
 func newTestParty(t *testing.T) *testParty {
@@ -30,7 +28,7 @@ func newTestParty(t *testing.T) *testParty {
 	if err != nil {
 		t.Fatalf("failed to generate X25519 keypair: %v", err)
 	}
-	idPub, idPriv, err := mode3.GenerateKey(rand.Reader)
+	idPub, idPriv, err := GenerateIdentity()
 	if err != nil {
 		t.Fatalf("failed to generate identity keypair: %v", err)
 	}
